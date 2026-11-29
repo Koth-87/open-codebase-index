@@ -705,7 +705,7 @@ describe("indexer clearIndex force rebuild", () => {
     expect(db.getChunksByFile(projectAFile)).toHaveLength(0);
     expect(db.getChunksByFile(projectBFile).length).toBeGreaterThan(0);
     expect(db.getMetadata(`index.embeddingStrategyVersion.${projectAHash}`)).toBeNull();
-    expect(db.getMetadata(`index.embeddingStrategyVersion.${projectBHash}`)).toBe("2");
+    expect(db.getMetadata(`index.embeddingStrategyVersion.${projectBHash}`)).toBe("3");
 
     const rebuiltStats = await restartedIndexerA.index();
     expect(rebuiltStats.failedChunks).toBe(0);

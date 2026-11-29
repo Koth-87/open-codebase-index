@@ -735,7 +735,7 @@ describe("indexer failed batch recovery", () => {
     expect(status.failedBatchesCount).toBe(0);
   });
 
-  it("rebuilds legacy failed-batch prompts with the current split strategy", async () => {
+  it("rejects an unverifiable legacy journal without embedding or deleting it", async () => {
     const indexer = createOllamaIndexer();
     await indexer.initialize();
 
@@ -770,38 +770,14 @@ describe("indexer failed batch recovery", () => {
       "utf-8"
     );
 
-    const embedPrompts: string[] = [];
-    fetchSpy.mockImplementation(async (url: string | URL | Request, init?: RequestInit) => {
-      if (String(url).endsWith("/api/tags")) {
-        return new Response(JSON.stringify({
-          models: [{ name: "nomic-embed-text" }],
-        }), { status: 200 });
-      }
-
-      const body = JSON.parse(String(init?.body ?? "{}")) as { prompt?: string };
-      const prompt = body.prompt ?? "";
-      embedPrompts.push(prompt);
-
-      if (prompt.includes("triggerFailure") && !prompt.includes("Part ")) {
-        return new Response(JSON.stringify({ error: "the input length exceeds the context length" }), { status: 500 });
-      }
-
-      return new Response(JSON.stringify({
-        embedding: Array.from({ length: 768 }, () => 0.1),
-      }), { status: 200 });
-    });
-
-    const retry = await indexer.retryFailedBatches();
-
-    expect(retry.failed).toBe(0);
-    expect(retry.remaining).toBe(0);
-    expect(retry.succeeded).toBe(1);
-    expect(embedPrompts.length).toBeGreaterThan(1);
-    expect(embedPrompts.some((prompt) => prompt.includes("Part 1/"))).toBe(true);
-    expect(embedPrompts.some((prompt) => prompt.includes("Part 2/"))).toBe(true);
+    const original = fs.readFileSync(failedBatchesPath, "utf-8");
+    fetchSpy.mockClear();
+    await expect(indexer.retryFailedBatches()).rejects.toThrow(/force=true/);
+    expect(fetchSpy.mock.calls.some(([url]) => !String(url).endsWith("/api/tags"))).toBe(false);
+    expect(fs.readFileSync(failedBatchesPath, "utf-8")).toBe(original);
   });
 
-  it("rebuilds retryable legacy failed-batch prompts with the provider-aware split budget", async () => {
+  it("regenerates split prompts from current source instead of replaying a legacy journal", async () => {
     const indexer = createOllamaIndexer();
     await indexer.initialize();
 
@@ -814,8 +790,8 @@ describe("indexer failed batch recovery", () => {
           chunks: [
             {
               id: "legacy-retryable",
-              text: "triggerFailure legacy retryable prompt",
-              content: "triggerFailure ".repeat(900),
+              text: "obsoleteJournalOnly prompt",
+              content: "obsoleteJournalOnly ".repeat(900),
               contentHash: "legacy-retryable-hash",
               metadata: {
                 filePath: sourceFile,
@@ -872,6 +848,8 @@ describe("indexer failed batch recovery", () => {
     expect(stats.failedChunks).toBe(0);
     expect(stats.indexedChunks).toBeGreaterThan(0);
     expect(embedPrompts.length).toBeGreaterThan(1);
+    expect(embedPrompts.some((prompt) => prompt.includes("obsoleteJournalOnly"))).toBe(false);
+    expect(embedPrompts.some((prompt) => prompt.includes("triggerFailure"))).toBe(true);
     expect(embedPrompts.some((prompt) => prompt.includes("Part 1/"))).toBe(true);
     expect(embedPrompts.some((prompt) => prompt.includes("Part 2/"))).toBe(true);
 
@@ -1349,41 +1327,18 @@ describe("indexer failed batch recovery", () => {
 
     try {
       const indexer = createIndexer();
+      failEmbeddings = true;
       const failedStats = await indexer.index();
 
-      expect(failedStats.failedChunks).toBe(0);
-      expect(failedStats.indexedChunks).toBeGreaterThan(0);
+      expect(failedStats.failedChunks).toBe(1);
+      expect(failedStats.indexedChunks).toBe(0);
 
       const failedBatchesPath = path.join(tempDir, ".opencode", "index", "failed-batches.json");
-      fs.writeFileSync(
-        failedBatchesPath,
-        JSON.stringify([
-          {
-            chunks: [
-              {
-                id: "chunk_abc123",
-                text: "export function alpha() { return 'alpha'; }",
-                content: "export function alpha() { return 'alpha'; }",
-                contentHash: "retry-hash",
-                metadata: {
-                  filePath: sourceFile,
-                  startLine: 1,
-                  endLine: 3,
-                  language: "typescript",
-                  chunkType: "function",
-                  hash: "retry-hash",
-                  name: "alpha",
-                },
-              },
-            ],
-            error: "previous failure",
-            attemptCount: 1,
-            lastAttempt: new Date().toISOString(),
-          },
-        ], null, 2),
-        "utf-8"
-      );
+      const [record] = readFailedBatchRecords<{ id: string }>(failedBatchesPath);
+      const originalId = record?.chunks[0]?.id;
+      expect(originalId).toBeTruthy();
 
+      failEmbeddings = false;
       failStorageOnRetry = true;
       const retry = await indexer.retryFailedBatches();
 
@@ -1398,7 +1353,7 @@ describe("indexer failed batch recovery", () => {
       }>;
 
       expect(persistedBatches).toHaveLength(1);
-      expect(persistedBatches[0]?.chunks[0]?.id).toBe("chunk_abc123");
+      expect(persistedBatches[0]?.chunks[0]?.id).toBe(originalId);
       expect(persistedBatches[0]?.error).toContain("vector store write failed");
       expect(persistedBatches[0]?.attemptCount).toBe(2);
     } finally {
@@ -1493,53 +1448,8 @@ describe("indexer failed batch recovery", () => {
     fs.writeFileSync(secondFile, "export function beta() { return 'beta'; }\n", "utf-8");
 
     const failedBatchesPath = path.join(tempDir, ".opencode", "index", "failed-batches.json");
-    fs.mkdirSync(path.dirname(failedBatchesPath), { recursive: true });
-    fs.writeFileSync(
-      failedBatchesPath,
-      JSON.stringify([
-        {
-          chunks: [
-            {
-              id: "chunk_alpha",
-              text: "export function alpha() { return 'alpha'; }",
-              content: "export function alpha() { return 'alpha'; }",
-              contentHash: "retry-alpha-hash",
-              metadata: {
-                filePath: sourceFile,
-                startLine: 1,
-                endLine: 1,
-                language: "typescript",
-                chunkType: "function",
-                hash: "retry-alpha-hash",
-                name: "alpha",
-              },
-            },
-            {
-              id: "chunk_beta",
-              text: "export function beta() { return 'beta'; }",
-              content: "export function beta() { return 'beta'; }",
-              contentHash: "retry-beta-hash",
-              metadata: {
-                filePath: secondFile,
-                startLine: 1,
-                endLine: 1,
-                language: "typescript",
-                chunkType: "function",
-                hash: "retry-beta-hash",
-                name: "beta",
-              },
-            },
-          ],
-          error: "previous grouped failure",
-          attemptCount: 1,
-          lastAttempt: new Date().toISOString(),
-        },
-      ], null, 2),
-      "utf-8"
-    );
-
     const indexer = createIndexer();
-    await indexer.initialize();
+    expect((await indexer.index()).failedChunks).toBe(2);
 
     const retry = await indexer.retryFailedBatches();
     const status = await indexer.getStatus();
@@ -1645,52 +1555,7 @@ describe("indexer failed batch recovery", () => {
     fs.writeFileSync(excludedFile, "export function ignored() { return 'hidden'; }\n", "utf-8");
 
     const globalFailedBatchesPath = path.join(tempHome, ".opencode", "global-index", "failed-batches.json");
-    fs.mkdirSync(path.dirname(globalFailedBatchesPath), { recursive: true });
-    fs.writeFileSync(
-      globalFailedBatchesPath,
-      JSON.stringify([
-        {
-          chunks: [
-            {
-              id: "hidden-parent-valid",
-              text: "export function alpha() { return 'a'; }",
-              content: "export function alpha() { return 'a'; }",
-              contentHash: "hidden-parent-valid-hash",
-              metadata: {
-                filePath: projectFile,
-                startLine: 1,
-                endLine: 1,
-                language: "typescript",
-                chunkType: "function",
-                hash: "hidden-parent-valid-hash",
-                name: "alpha",
-              },
-            },
-            {
-              id: "hidden-parent-excluded",
-              text: "export function ignored() { return 'hidden'; }",
-              content: "export function ignored() { return 'hidden'; }",
-              contentHash: "hidden-parent-excluded-hash",
-              metadata: {
-                filePath: excludedFile,
-                startLine: 1,
-                endLine: 1,
-                language: "typescript",
-                chunkType: "function",
-                hash: "hidden-parent-excluded-hash",
-                name: "ignored",
-              },
-            },
-          ],
-          error: "previous hidden-parent failure",
-          attemptCount: 1,
-          lastAttempt: new Date().toISOString(),
-        },
-      ], null, 2),
-      "utf-8"
-    );
-
-    const indexer = _indexers[_indexers.push(new Indexer(projectRoot, parseConfig({
+    const globalIndexer = (includeExcluded: string[]) => _indexers[_indexers.push(new Indexer(projectRoot, parseConfig({
       embeddingProvider: "custom",
       customProvider: {
         baseUrl: "http://localhost:11434/v1",
@@ -1699,18 +1564,27 @@ describe("indexer failed batch recovery", () => {
       },
       scope: "global",
       indexing: {
+        includeExcluded,
         watchFiles: false,
         retries: 0,
         retryDelayMs: 1,
       },
     }), "opencode")) - 1];
 
-    await indexer.initialize();
+    const first = globalIndexer([".hidden/**"]);
+    failEmbeddings = true;
+    expect((await first.index()).failedChunks).toBe(2);
+    await first.close();
+    failEmbeddings = false;
+    const texts = captureSuccessfulEmbeddingTexts();
+    const indexer = globalIndexer([]);
     const retry = await indexer.retryFailedBatches();
 
     expect(retry.succeeded).toBe(1);
     expect(retry.failed).toBe(0);
     expect(retry.remaining).toBe(0);
+    expectAllMarkersEmbedded(texts, ["function alpha"]);
+    expectNoMarkersEmbedded(texts, ["function ignored"]);
     expect(fs.existsSync(globalFailedBatchesPath)).toBe(false);
   });
 
@@ -1741,35 +1615,6 @@ describe("indexer failed batch recovery", () => {
     });
 
     const failedBatchesPath = path.join(tempDir, ".opencode", "index", "failed-batches.json");
-    fs.mkdirSync(path.dirname(failedBatchesPath), { recursive: true });
-    fs.writeFileSync(
-      failedBatchesPath,
-      JSON.stringify([
-        {
-          chunks: [
-            {
-              id: "non-retryable-custom-provider-chunk",
-              text: "export function alpha() { return 'alpha'; }",
-              content: "export function alpha() { return 'alpha'; }",
-              contentHash: "non-retryable-custom-provider-hash",
-              metadata: {
-                filePath: sourceFile,
-                startLine: 1,
-                endLine: 1,
-                language: "typescript",
-                chunkType: "function",
-                hash: "non-retryable-custom-provider-hash",
-                name: "alpha",
-              },
-            },
-          ],
-          error: "previous custom provider failure",
-          attemptCount: 1,
-          lastAttempt: new Date().toISOString(),
-        },
-      ], null, 2),
-      "utf-8"
-    );
 
     const retryingIndexer = _indexers[_indexers.push(new Indexer(tempDir, parseConfig({
       embeddingProvider: "custom",
@@ -1785,7 +1630,8 @@ describe("indexer failed batch recovery", () => {
       },
     }), "opencode")) - 1];
 
-    await retryingIndexer.initialize();
+    expect((await retryingIndexer.index()).failedChunks).toBe(1);
+    embedCallCount = 0;
     const retry = await retryingIndexer.retryFailedBatches();
 
     expect(embedCallCount).toBe(1);
@@ -1905,7 +1751,12 @@ describe("indexer failed batch recovery", () => {
   it("preserves previously indexed chunk in branch catalog when stale failed-batch retry fails", async () => {
     const indexer = createIndexer();
 
-    // Step 1: Initial successful index
+    // Save an authentic journal, then recover its chunk before replaying it.
+    const failedBatchesPath = path.join(tempDir, ".opencode", "index", "failed-batches.json");
+    failEmbeddings = true;
+    expect((await indexer.index()).failedChunks).toBe(1);
+    const staleJournal = fs.readFileSync(failedBatchesPath);
+    failEmbeddings = false;
     const initialStats = await indexer.index();
     expect(initialStats.failedChunks).toBe(0);
     expect(initialStats.indexedChunks).toBeGreaterThan(0);
@@ -1922,40 +1773,14 @@ describe("indexer failed batch recovery", () => {
     const existingChunkId = branchChunksBefore[0];
     expect(existingChunkId).toBeDefined();
 
-    // Step 3: Manually write a stale failed-batch entry for that same unchanged chunk
-    const failedBatchesPath = path.join(tempDir, ".opencode", "index", "failed-batches.json");
-    fs.writeFileSync(
-      failedBatchesPath,
-      JSON.stringify([
-        {
-          chunks: [
-            {
-              id: existingChunkId,
-              text: "export function alpha() { return 'alpha'; }",
-              content: "export function alpha() { return 'alpha'; }",
-              contentHash: "stale-hash",
-              metadata: {
-                filePath: "src/index.ts",
-                startLine: 1,
-                endLine: 3,
-                language: "typescript",
-                chunkType: "function",
-                hash: "stale-hash",
-                name: "alpha",
-              },
-            },
-          ],
-          error: "stale previous failure",
-          attemptCount: 1,
-          lastAttempt: new Date().toISOString(),
-        },
-      ], null, 2),
-      "utf-8"
-    );
+    // Step 3: Restore the stale failure for the same unchanged chunk.
+    fs.writeFileSync(failedBatchesPath, staleJournal);
 
-    // Step 4: Make the later index() rerun fail embedding for that retryable chunk
+    // A valid cached vector would bypass the provider. Simulate a cache miss,
+    // leaving the previously indexed chunk and its branch membership intact.
     failEmbeddings = true;
-    const retryStats = await indexer.index();
+    const cacheMiss = vi.spyOn(Database.prototype, "getMissingEmbeddings").mockImplementation((keys) => keys);
+    const retryStats = await indexer.index().finally(() => cacheMiss.mockRestore());
 
     // Step 5: Assert the failed batch persists AND the branch catalog still contains that chunk id
     expect(retryStats.failedChunks).toBeGreaterThan(0);

@@ -27,6 +27,7 @@ function copyIndexedMigrationMetadataToBranch(database: Database, catalogIdentit
   const indexedSuffix = hashContent("main").slice(0, 24);
   const branchSuffix = hashContent(catalogIdentity).slice(0, 24);
   for (const prefix of [
+    "index.embeddingSelection",
     "index.callGraphResolutionVersion",
     "index.callGraphStorageVersion",
     "index.parser.javascriptVersion",
@@ -128,6 +129,19 @@ describe("pr_impact tool", () => {
     await indexer.getStatus();
     return (indexer as unknown as { database: Database }).database;
   }
+
+  it("rejects an incompatible index before resolving a PR or preparing its branch", async () => {
+    const writer = await createIndexer();
+    const db = await getDatabase(writer);
+    db.setMetadata("index.embeddingStrategyVersion", "2");
+    const reader = new Indexer(tempDir, parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "http://localhost:11434/v1", model: "mock-model", dimensions: 8 },
+    }), "opencode");
+    _indexers.push(reader);
+    await expect(reader.getPrImpact({ pr: 1 })).rejects.toThrow(/embedding strategy mismatch/i);
+    expect(getChangedFiles).not.toHaveBeenCalled();
+  });
 
   it("happy path returns formatted report with expected sections", async () => {
     (getChangedFiles as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({

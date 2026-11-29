@@ -10,6 +10,8 @@ export interface PendingChunk {
   storageText: string;
   content: string;
   contentHash: string;
+  fileProof?: string;
+  catalogKey?: string;
   metadata: ChunkMetadata;
 }
 
@@ -60,6 +62,8 @@ export function normalizePendingChunk(rawChunk: unknown, maxChunkTokens?: number
     storageText?: unknown;
     content?: unknown;
     contentHash?: unknown;
+    fileProof?: unknown;
+    catalogKey?: unknown;
     metadata?: unknown;
   };
 
@@ -120,6 +124,8 @@ export function normalizePendingChunk(rawChunk: unknown, maxChunkTokens?: number
     storageText: typeof chunk.storageText === "string" ? chunk.storageText : createPendingChunkStorageText(texts),
     content: typeof chunk.content === "string" ? chunk.content : "",
     contentHash: chunk.contentHash,
+    fileProof: typeof chunk.fileProof === "string" ? chunk.fileProof : undefined,
+    catalogKey: typeof chunk.catalogKey === "string" ? chunk.catalogKey : undefined,
     metadata: chunk.metadata as ChunkMetadata,
   };
 }
@@ -136,6 +142,10 @@ export function getPendingChunkFilePath(rawChunk: unknown): string | null {
 
   const metadata = chunk.metadata as { filePath?: unknown };
   return typeof metadata.filePath === "string" ? metadata.filePath : null;
+}
+
+export function pendingCatalog(raw: unknown): string | undefined {
+  return raw && typeof raw === "object" && "catalogKey" in raw && typeof raw.catalogKey === "string" ? raw.catalogKey : undefined;
 }
 
 export function normalizeFailedBatch(batch: SerializedFailedBatch, maxChunkTokens?: number): FailedBatch | null {

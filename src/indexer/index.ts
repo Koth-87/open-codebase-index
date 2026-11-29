@@ -10,6 +10,7 @@ import pRetry from "p-retry";
 import { type EmbeddingBatchConfig, type EmbeddingFallbackConfig, ParsedCodebaseIndexConfig, type RerankerConfig } from "../config/schema.js";
 import { ConfiguredProviderInfo, resolveConfiguredEmbeddingProvider } from "../embeddings/detector.js";
 import { EmbeddingFallbackError, reportEmbeddingFallback } from "../embeddings/fallback.js";
+import { embeddingContract, embeddingKey, metadataHashes, EMBEDDING_STRATEGY_VERSION } from "./embedding-identity.js";
 import {
   createEmbeddingProvider,
   EmbeddingProviderInterface,
@@ -101,6 +102,7 @@ import {
   createPendingChunkStorageText,
   createPendingEmbeddingRequestBatches,
   getPendingChunkFilePath,
+  pendingCatalog,
   getUniquePendingChunksFromRequests,
   hasAllEmbeddingParts,
   normalizeFailedBatch,
@@ -764,6 +766,7 @@ enum IncompatibilityCode {
   DIMENSION_MISMATCH = "DIMENSION_MISMATCH",
   MODEL_MISMATCH = "MODEL_MISMATCH",
   EMBEDDING_STRATEGY_MISMATCH = "EMBEDDING_STRATEGY_MISMATCH",
+  EMBEDDING_CONTRACT_MISMATCH = "EMBEDDING_CONTRACT_MISMATCH",
   PATH_STORAGE_MISMATCH = "PATH_STORAGE_MISMATCH",
 }
 
@@ -777,7 +780,6 @@ interface IndexCompatibility {
 const INDEX_METADATA_VERSION = "1";
 const PROJECT_PATH_STORAGE_VERSION = "2";
 const GLOBAL_PATH_STORAGE_VERSION = "1";
-const EMBEDDING_STRATEGY_VERSION = "2";
 type BranchMigrationVersionRecord = readonly [prefix: string, version: string];
 
 const BRANCH_MIGRATION_VERSIONS = {
@@ -883,7 +885,7 @@ function promoteIdentifierMatches(
             chunkType,
             name: chunk.name ?? undefined,
             language: chunk.language,
-            hash: chunk.contentHash,
+            ...metadataHashes(chunk.contentHash),
             ...metadataFromBlame(blameFromChunkData(chunk)),
           };
 
@@ -1002,7 +1004,7 @@ export function buildSymbolDefinitionLane(
           chunkType,
           name: chunk.name ?? undefined,
           language: chunk.language,
-          hash: chunk.contentHash,
+          ...metadataHashes(chunk.contentHash),
           ...metadataFromBlame(blameFromChunkData(chunk)),
         },
       });
@@ -1921,7 +1923,7 @@ export class Indexer {
       chunkType: (chunk.nodeType ?? "other") as ChunkMetadata["chunkType"],
       name: chunk.name,
       language: chunk.language,
-      hash: chunk.contentHash,
+      ...metadataHashes(chunk.contentHash),
       documentLocation: chunk.documentKind === "pdf"
         ? {
             kind: "pdf",
@@ -1948,6 +1950,15 @@ export class Indexer {
 
   private getProjectEmbeddingStrategyMetadataKey(projectIdentityHash = this.projectIdentityHash): string {
     return `index.embeddingStrategyVersion.${projectIdentityHash}`;
+  }
+
+  private fileSelectionProof(contract: string, catalogIdentity = this.getBranchCatalogIdentity()): string {
+    const indexing = this.config.indexing;
+    // Global catalogs share one file-hash map. A sibling's completed file (or
+    // partial checkpoint) is not proof of membership in this catalog.
+    const catalog = this.config.scope === "global" ? this.getBranchCatalogKeyFor(catalogIdentity) : null;
+    return hashContent(JSON.stringify([contract, catalog, indexing.linesPerChunk, indexing.maxChunksPerFile,
+      indexing.semanticOnly, indexing.fallbackToTextOnMaxChunks]));
   }
 
   private getProjectForceReembedMetadataKey(projectIdentityHash = this.projectIdentityHash): string {
@@ -2003,6 +2014,9 @@ export class Indexer {
     database: Database,
     catalogIdentity = this.getBranchCatalogIdentity(),
   ): boolean {
+    if (this.configuredProviderInfo && this.config.indexing.mode !== "structural"
+      && database.getMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection", catalogIdentity))
+        !== this.fileSelectionProof(embeddingContract(this.configuredProviderInfo, this.config.embeddingFallback), catalogIdentity)) return false;
     if (database.getMetadata(this.getCallGraphResolutionMetadataKey(catalogIdentity)) !== CALL_GRAPH_RESOLUTION_VERSION) {
       return false;
     }
@@ -2028,16 +2042,16 @@ export class Indexer {
       return false;
     }
 
-    const roots = this.getScopedRoots();
-
-    if (Array.from(this.fileHashCache.keys()).some((filePath) => this.isFileInCurrentScope(filePath, roots))) {
+    // A KB can belong to many projects. Only a project-local path or an
+    // owned catalog establishes that this project has data to migrate.
+    if (Array.from(this.fileHashCache.keys()).some((filePath) => this.isFileInProjectRoot(filePath))) {
       return true;
     }
 
     for (const batch of this.loadSerializedFailedBatches()) {
       if (batch.chunks.some((chunk) => {
         const filePath = getPendingChunkFilePath(chunk);
-        return filePath !== null && this.isFileInCurrentScope(filePath, roots);
+        return filePath !== null && this.isFileInProjectRoot(filePath);
       })) {
         return true;
       }
@@ -2047,7 +2061,7 @@ export class Indexer {
       return false;
     }
 
-    if (this.getBranchCatalogKeys().some((branchKey) => {
+    if (this.database.getAllBranches().filter((key) => key.startsWith(`${this.projectIdentityHash}:`)).some((branchKey) => {
       const branchChunkIds = this.database!.getBranchChunkIds(branchKey);
       if (branchChunkIds.length > 0) {
         return true;
@@ -2070,7 +2084,7 @@ export class Indexer {
       return false;
     }
 
-    return this.store.getAllMetadata().some(({ metadata }) => this.isFileInCurrentScope(metadata.filePath, roots));
+    return this.store.getAllMetadata().some(({ metadata }) => this.isFileInProjectRoot(metadata.filePath));
   }
 
   private loadStoredEmbeddingStrategyVersion(): string | null {
@@ -2092,8 +2106,8 @@ export class Indexer {
     }
 
     const legacySharedVersion = this.database.getMetadata("index.embeddingStrategyVersion");
-    if (legacySharedVersion && this.hasScopedIndexedData()) {
-      return legacySharedVersion;
+    if (this.hasScopedIndexedData()) {
+      return legacySharedVersion ?? "1";
     }
 
     return null;
@@ -2228,9 +2242,11 @@ export class Indexer {
     this.saveFileHashCache();
   }
 
-  private clearScopedFailedBatches(roots: string[]): void {
+  private clearScopedFailedBatches(roots: string[], projectRoot: string): void {
     this.rewriteFailedBatchState((chunk) => {
       const filePath = getPendingChunkFilePath(chunk);
+      const owner = pendingCatalog(chunk);
+      if (owner && !owner.startsWith(`${this.getProjectIdentityHash(projectRoot)}:`)) return true;
       return filePath === null || !this.isFileInCurrentScope(filePath, roots);
     });
   }
@@ -2239,11 +2255,13 @@ export class Indexer {
     return Array.from(this.fileHashCache.keys()).some((filePath) => !this.isFileInCurrentScope(filePath, roots));
   }
 
-  private hasForeignScopedFailedBatches(roots: string[]): boolean {
+  private hasForeignScopedFailedBatches(roots: string[], projectRoot: string): boolean {
     for (const batch of this.loadSerializedFailedBatches()) {
       if (batch.chunks.some((chunk) => {
         const filePath = getPendingChunkFilePath(chunk);
-        return filePath === null || !this.isFileInCurrentScope(filePath, roots);
+        const owner = pendingCatalog(chunk);
+        return (owner !== undefined && !owner.startsWith(`${this.getProjectIdentityHash(projectRoot)}:`))
+          || filePath === null || !this.isFileInCurrentScope(filePath, roots);
       })) {
         return true;
       }
@@ -2405,6 +2423,7 @@ export class Indexer {
       embeddingModel: this.configuredProviderInfo.modelInfo.model,
       embeddingDimensions: this.configuredProviderInfo.modelInfo.dimensions,
       embeddingStrategyVersion: EMBEDDING_STRATEGY_VERSION,
+      embeddingContract: embeddingContract(this.configuredProviderInfo, this.config.embeddingFallback),
       compatibilityDecision,
     };
   }
@@ -2425,7 +2444,8 @@ export class Indexer {
       && recovery.embeddingProvider === configuredProviderInfo.provider
       && recovery.embeddingModel === configuredProviderInfo.modelInfo.model
       && recovery.embeddingDimensions === configuredProviderInfo.modelInfo.dimensions
-      && recovery.embeddingStrategyVersion === EMBEDDING_STRATEGY_VERSION;
+      && recovery.embeddingStrategyVersion === EMBEDDING_STRATEGY_VERSION
+      && recovery.embeddingContract === embeddingContract(configuredProviderInfo, this.config.embeddingFallback);
   }
 
   private hasUnknownLegacyForceIndexClear(owner: IndexLockOwner): boolean {
@@ -2477,6 +2497,10 @@ export class Indexer {
           );
         }
         if (!this.matchesCurrentClearRecoveryConfiguration(owner.clearRecovery)) {
+          if (!owner.clearRecovery.embeddingContract && owner.clearRecovery.embeddingStrategyVersion === "2") {
+            throw new Error(`Interrupted v2 global clear ${owner.token} predates embedding-contract recording. ` +
+              "The recovery marker was retained. Use the originating pre-upgrade binary and matching project settings to finish recovery before upgrading.");
+          }
           throw new Error(
             `Cannot automatically recover interrupted global clear ${owner.token}: ` +
             "the current embedding configuration does not match the originating lease. " +
@@ -2573,9 +2597,11 @@ export class Indexer {
         const chunks = records[i].chunks.filter((rawChunk) => {
           const chunkId = getPendingChunkId(rawChunk);
           if (chunkId !== null) {
-            if (resolvedChunkIds.has(chunkId)) return false;
-            if (seenChunkIds.has(chunkId)) return false;
-            seenChunkIds.add(chunkId);
+            const owner = pendingCatalog(rawChunk) ?? this.getBranchCatalogKey();
+            if (owner === this.getBranchCatalogKey() && resolvedChunkIds.has(chunkId)) return false;
+            const recordKey = JSON.stringify([owner, chunkId]);
+            if (seenChunkIds.has(recordKey)) return false;
+            seenChunkIds.add(recordKey);
           }
           return true;
         });
@@ -2722,7 +2748,7 @@ export class Indexer {
         for (const rawChunk of batch.chunks) {
           const filePath = getPendingChunkFilePath(rawChunk);
           const inScope = roots === null || (filePath !== null && this.isFileInCurrentScope(filePath, roots));
-          if (!inScope) {
+          if (!inScope || (pendingCatalog(rawChunk) ?? this.getBranchCatalogKey()) !== this.getBranchCatalogKey()) {
             this.writeFailedBatchRecord(state, { ...batch, chunks: [rawChunk] });
             continue;
           }
@@ -2763,6 +2789,7 @@ export class Indexer {
     latestById: ReadonlyMap<string, FailedChunkRecordMetadata>,
     roots: string[] | null,
     shouldProcess: (filePath: string | null) => boolean,
+    contract: string,
     maxChunkTokens?: number,
   ): Generator<RetryableFailedChunkRecord> {
     const yielded = new Set<string>();
@@ -2784,14 +2811,15 @@ export class Indexer {
 
         const filePath = getPendingChunkFilePath(rawChunk);
         const inScope = roots === null || (filePath !== null && this.isFileInCurrentScope(filePath, roots));
-        if (!inScope || !shouldProcess(filePath)) {
+        if (!inScope || !shouldProcess(filePath) || (pendingCatalog(rawChunk) ?? this.getBranchCatalogKey()) !== this.getBranchCatalogKey()) {
           continue;
         }
 
         const normalized = normalizeFailedBatch({ ...batch, chunks: [rawChunk] }, maxChunkTokens);
         const chunk = normalized?.chunks[0];
-        if (!chunk) {
-          continue;
+        if (!chunk || chunk.contentHash !== embeddingKey(hashContent(chunk.content), contract, chunk.texts)
+          || chunk.metadata.embeddingKey !== chunk.contentHash || chunk.metadata.hash !== hashContent(chunk.content)) {
+          throw new Error("Failed embedding record does not match the current prompts or provider contract. Run index_codebase with force=true to regenerate it.");
         }
         yielded.add(chunkId);
         yield {
@@ -2805,7 +2833,11 @@ export class Indexer {
   private restoreMissingChunkRows(database: Database, chunks: readonly PendingChunk[]): void {
     const missing: ChunkData[] = [];
     for (const chunk of chunks) {
-      if (database.getChunk(chunk.id)) {
+      const stored = database.getChunk(chunk.id);
+      if (stored && stored.contentHash !== chunk.contentHash) {
+        throw new Error("Failed embedding record no longer matches its chunk row. Reindex the source before retrying.");
+      }
+      if (stored) {
         continue;
       }
       missing.push({
@@ -4354,7 +4386,7 @@ export class Indexer {
     for (const { key, metadata } of allMetadata) {
       const chunkData: ChunkData = {
         chunkId: key,
-        contentHash: metadata.hash,
+        contentHash: metadata.embeddingKey ?? metadata.hash,
         filePath: metadata.filePath,
         startLine: metadata.startLine,
         endLine: metadata.endLine,
@@ -4419,6 +4451,7 @@ export class Indexer {
     this.database.setMetadata("index.embeddingProvider", provider.provider);
     this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
     this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
+    this.database.setMetadata("index.embeddingContract", embeddingContract(provider, this.config.embeddingFallback));
     this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
     if (this.localModuleResolutionConfigHash !== null) {
       this.database.setMetadata(
@@ -4527,6 +4560,16 @@ export class Indexer {
       };
     }
 
+    const storedContract = this.database?.getMetadata("index.embeddingContract");
+    if (storedMetadata.embeddingProvider !== currentProvider || (storedContract && storedContract !== embeddingContract(provider, this.config.embeddingFallback))) {
+      return {
+        compatible: false,
+        code: IncompatibilityCode.EMBEDDING_CONTRACT_MISMATCH,
+        reason: "Embedding provider contract changed. Run index_codebase with force=true to rebuild.",
+        storedMetadata,
+      };
+    }
+
     if (storedMetadata.embeddingStrategyVersion !== EMBEDDING_STRATEGY_VERSION) {
       return {
         compatible: false,
@@ -4534,13 +4577,6 @@ export class Indexer {
         reason: `Embedding strategy mismatch: index was built with embedding strategy v${storedMetadata.embeddingStrategyVersion}, but the current code requires v${EMBEDDING_STRATEGY_VERSION}. Run index_codebase with force=true to rebuild cached embeddings.`,
         storedMetadata,
       };
-    }
-
-    if (storedMetadata.embeddingProvider !== currentProvider) {
-      this.logger.warn("Provider changed", {
-        storedProvider: storedMetadata.embeddingProvider,
-        currentProvider,
-      });
     }
 
     return {
@@ -4854,7 +4890,7 @@ export class Indexer {
       const alreadyIndexed = database.getBranchChunkIds(branchKey).length > 0
         && database.getBranchSymbolIds(branchKey).length > 0;
       const migrationsCurrent = this.areBranchMigrationVersionsCurrent(database);
-      if (alreadyIndexed && migrationsCurrent && this.getStoredBranchCommit(database) === normalizedCommit) {
+      if (alreadyIndexed && migrationsCurrent && this.indexCompatibility?.compatible && this.getStoredBranchCommit(database) === normalizedCommit) {
         return { prepared: false };
       }
 
@@ -4888,6 +4924,8 @@ export class Indexer {
     const structuralGeneration = isStructural
       ? hashContent(`${Date.now()}:${Math.random()}:${this.getBranchCatalogKey()}`)
       : null;
+    const contract = isStructural ? "" : embeddingContract(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), this.config.embeddingFallback);
+    const selection = isStructural ? "" : this.fileSelectionProof(contract);
     throwIfOperationAborted(signal);
     const materializedCommit = isGitRepo(this.materializedProjectRoot)
       ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
@@ -5046,7 +5084,7 @@ export class Indexer {
       materializedRoot: this.materializedProjectRoot,
       files,
       currentPaths: currentStoredFilePaths,
-      previousHashes: this.fileHashCache,
+      previousHashes: new Map(Array.from(this.fileHashCache, ([file, proof]) => [file, proof.split(":")[0]])),
       toMaterializedPath: (file) => this.toMaterializedFilePath(file),
       inScope: scopedRoots ? (file) => this.isFileInCurrentScope(file, scopedRoots) : undefined,
       readSnapshot: () => database.getMetadata(javaScriptGraphDependencyKey),
@@ -5090,7 +5128,8 @@ export class Indexer {
         });
         continue;
       }
-      currentFileHashes.set(storedPath, currentHash);
+      const fileProof = isStructural ? currentHash : `${currentHash}:${selection}`;
+      currentFileHashes.set(storedPath, fileProof);
       const descriptor: ChangedFileDescriptor = {
         storedPath,
         materializedPath: file.path,
@@ -5099,7 +5138,7 @@ export class Indexer {
       };
       allFileDescriptors.set(storedPath, descriptor);
 
-      const cachedHashMatches = this.fileHashCache.get(storedPath) === currentHash;
+      const cachedHashMatches = this.fileHashCache.get(storedPath) === fileProof;
       if (!cachedHashMatches) graphRefresh.recordSourceChange(storedPath);
       const needsCallGraphRefresh = cachedHashMatches && graphRefresh.cachedSourceNeedsRefresh(storedPath, hasPhpOrCFamilyChunks);
       const requiresSwiftParserUpgrade =
@@ -5201,7 +5240,7 @@ export class Indexer {
       if (forceScopedReembed && scopedRoots && this.isFileInCurrentScope(metadata.filePath, scopedRoots)) {
         continue;
       }
-      existingChunks.set(key, metadata.hash);
+      existingChunks.set(key, metadata.embeddingKey ?? metadata.hash);
       existingMetadataById.set(key, metadata);
       const fileChunks = existingChunksByFile.get(metadata.filePath) ?? new Set<string>();
       fileChunks.add(key);
@@ -5455,8 +5494,16 @@ export class Indexer {
             chunk,
           })));
 
-          for (const { id, chunk } of chunksWithIds) {
-            const contentHash = generateChunkHash(chunk);
+          for (const { id: sourceId, chunk } of chunksWithIds) {
+            const sourceHash = generateChunkHash(chunk);
+            const texts = isStructural ? [] : createEmbeddingTexts(chunk, parsed.path, maxChunkTokens).map((text) => ({
+              text,
+              tokenCount: estimateTokens(text),
+            }));
+            const contentHash = isStructural ? sourceHash : embeddingKey(sourceHash, contract, texts);
+            // Branch memberships point at a single shared row per ID. Equal source
+            // coordinates need not have equal parser labels (and hence prompts).
+            const id = isStructural ? sourceId : `${sourceId}_${contentHash.slice(-16)}`;
             const existingContentHash = existingChunks.get(id);
             const existingChunk = gitBlameEnabled ? database.getChunk(id) : null;
             const blame = gitBlameEnabled && !chunk.documentLocation && existingContentHash !== contentHash
@@ -5504,12 +5551,10 @@ export class Indexer {
               continue;
             }
 
-            const texts = isStructural ? [] : createEmbeddingTexts(chunk, parsed.path, maxChunkTokens).map((text) => ({
-              text,
-              tokenCount: estimateTokens(text),
-            }));
             pendingChunks.push({
               id,
+              catalogKey: branchCatalogKey,
+              fileProof: currentFileHashes.get(parsed.path),
               texts,
               storageText: createPendingChunkStorageText(texts),
               content: chunk.content,
@@ -5521,7 +5566,8 @@ export class Indexer {
                 chunkType: chunk.chunkType,
                 name: chunk.name,
                 language: chunk.language,
-                hash: contentHash,
+                hash: sourceHash,
+                embeddingKey: isStructural ? undefined : contentHash,
                 documentLocation: chunk.documentLocation,
                 sourceText: isStructural || chunk.documentLocation ? chunk.content : undefined,
                 ...blameMetadata,
@@ -5718,6 +5764,7 @@ export class Indexer {
         failedProcessing.latestById,
         scopedRoots,
         shouldRetryFailedPath,
+        contract,
         maxChunkTokens,
       );
       for (const retryBatch of iterateOrderedFileBatches(
@@ -5898,6 +5945,7 @@ export class Indexer {
           }
         }
         saveBranchMigrationVersions(database, migrationSuffix);
+        if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
         this.saveBranchCommit(database, indexedCommit);
         if (isStructural) this.saveStructuralIndexMetadata();
         else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
@@ -5991,6 +6039,7 @@ export class Indexer {
         database.setMetadata(this.getProjectMigrationFinalizedMetadataKey(), "true");
       }
       saveBranchMigrationVersions(database, migrationSuffix);
+      if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
       this.saveBranchCommit(database, indexedCommit);
       if (isStructural) this.saveStructuralIndexMetadata();
       else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
@@ -6833,13 +6882,17 @@ export class Indexer {
     const cachedFileHashes = scopedRoots
       ? new Map(Array.from(this.fileHashCache).filter(([filePath]) => this.isFileInCurrentScope(filePath, scopedRoots)))
       : this.fileHashCache;
+    const selection = this.config.indexing.mode === "structural" ? "" : this.fileSelectionProof(
+      embeddingContract(requireLoadedCapability(this.configuredProviderInfo, "embedding provider configuration"), this.config.embeddingFallback),
+    );
     if (cachedFileHashes.size !== currentFileHashes.size) {
       return { readable: true, current: false, reason: "files-changed" };
     }
     let comparedHashes = 0;
     for (const [filePath, currentHash] of currentFileHashes) {
       throwIfOperationAborted(options.signal);
-      if (cachedFileHashes.get(filePath) !== currentHash) {
+      const sourceHash = path.extname(filePath).toLowerCase() === ".pdf" ? hashContent(`${currentHash}:${PDF_EXTRACTION_VERSION}`) : currentHash;
+      if (cachedFileHashes.get(filePath) !== (selection ? `${sourceHash}:${selection}` : sourceHash)) {
         return { readable: true, current: false, reason: "files-changed" };
       }
       comparedHashes += 1;
@@ -6930,6 +6983,7 @@ export class Indexer {
     database.deleteMetadata("index.embeddingProvider");
     database.deleteMetadata("index.embeddingModel");
     database.deleteMetadata("index.embeddingDimensions");
+    database.deleteMetadata("index.embeddingContract");
     database.deleteMetadata("index.embeddingStrategyVersion");
     const projectIdentityHash = this.getProjectIdentityHash(projectRoot);
     database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey(projectIdentityHash));
@@ -6987,13 +7041,13 @@ export class Indexer {
       allMetadata.some(({ metadata }) => !this.isFileInCurrentScope(metadata.filePath, roots)) ||
       this.hasForeignScopedBranchData(projectRoot, roots) ||
       this.hasForeignScopedFileHashData(roots) ||
-      this.hasForeignScopedFailedBatches(roots);
+      this.hasForeignScopedFailedBatches(roots, projectRoot);
 
     if (compatibilityDecision !== "compatible" && hasForeignData) {
       if (compatibilityDecision === "embedding-strategy-mismatch") {
         this.clearSharedIndexProjectData(requireLoadedCapability(store, "vector store"), invertedIndex, database, roots, projectRoot);
         this.clearScopedFileHashCache(roots);
-        this.clearScopedFailedBatches(roots);
+        this.clearScopedFailedBatches(roots, projectRoot);
         const projectIdentityHash = this.getProjectIdentityHash(projectRoot);
         database.setMetadata(this.getProjectForceReembedMetadataKey(projectIdentityHash), "true");
         database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey(projectIdentityHash));
@@ -7018,7 +7072,7 @@ export class Indexer {
 
     this.clearSharedIndexProjectData(requireLoadedCapability(store, "vector store"), invertedIndex, database, roots, projectRoot);
     this.clearScopedFileHashCache(roots);
-    this.clearScopedFailedBatches(roots);
+    this.clearScopedFailedBatches(roots, projectRoot);
     if (projectRoot === this.projectRoot) {
       this.indexCompatibility = compatibility;
     }
@@ -7076,6 +7130,7 @@ export class Indexer {
     database.deleteMetadata("index.embeddingProvider");
     database.deleteMetadata("index.embeddingModel");
     database.deleteMetadata("index.embeddingDimensions");
+    database.deleteMetadata("index.embeddingContract");
     database.deleteMetadata("index.embeddingStrategyVersion");
     database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey());
     database.deleteMetadata(this.getProjectForceReembedMetadataKey());
@@ -7264,11 +7319,14 @@ export class Indexer {
 
   private async retryFailedBatchesUnlocked(): Promise<{ succeeded: number; failed: number; remaining: number }> {
     const { store, provider, invertedIndex, database, configuredProviderInfo } = this.requireLoadedIndexState();
+    if (!this.indexCompatibility?.compatible) throw new Error(this.indexCompatibility?.reason ?? "Incompatible embedding index");
     const maxChunkTokens = getSafeEmbeddingChunkTokenLimit(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
     const providerRateLimits = this.getProviderRateLimits(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration").provider);
     const roots = this.config.scope === "global" ? this.getScopedRoots() : null;
     const shouldProcessFailedPath = (filePath: string | null): boolean =>
       filePath === null || !this.isStoredPathExcluded(filePath);
+    const selection = this.fileSelectionProof(embeddingContract(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), this.config.embeddingFallback));
+    const observedProofs = new Map<string, string>();
     const failedProcessing = this.prepareFailedBatchProcessing(roots, shouldProcessFailedPath);
 
     if (failedProcessing.latestById.size === 0) {
@@ -7286,6 +7344,7 @@ export class Indexer {
         failedProcessing.latestById,
         roots,
         shouldProcessFailedPath,
+        embeddingContract(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), this.config.embeddingFallback),
         maxChunkTokens,
       );
       for (const retryBatch of iterateOrderedFileBatches(
@@ -7294,6 +7353,23 @@ export class Indexer {
         this.fileBatchLimits,
       )) {
         const chunks = retryBatch.map(({ chunk }) => chunk);
+        for (const chunk of chunks) {
+          const file = chunk.metadata.filePath;
+          if (!this.isFileInCurrentScope(file, this.getScopedRoots())) throw new Error("Cannot retry a source outside this catalog. Reindex the source.");
+          if (!observedProofs.has(file)) {
+            let hash: string;
+            try {
+              hash = hashFile(this.toMaterializedFilePath(file));
+            } catch {
+              throw new Error("Retry source is missing or unreadable. Run index_codebase to refresh it.");
+            }
+            if (path.extname(file).toLowerCase() === ".pdf") hash = hashContent(`${hash}:${PDF_EXTRACTION_VERSION}`);
+            observedProofs.set(file, `${hash}:${selection}`);
+          }
+          if (chunk.fileProof !== observedProofs.get(file) || chunk.catalogKey !== this.getBranchCatalogKey()) {
+            throw new Error("Retry source or catalog changed. Run index_codebase to regenerate pending inputs.");
+          }
+        }
         const attemptCounts = new Map(retryBatch.map(({ chunk, attemptCount }) => [chunk.id, attemptCount]));
         // Restore chunk rows that a recovery health check may have collected
         // as orphans: a failed chunk checkpointed before its embedding has a
@@ -7356,7 +7432,8 @@ export class Indexer {
     for (const batch of this.loadSerializedFailedBatches()) {
       for (const rawChunk of batch.chunks) {
         const filePath = getPendingChunkFilePath(rawChunk);
-        if (roots && (filePath === null || !this.isFileInCurrentScope(filePath, roots))) {
+        if ((pendingCatalog(rawChunk) ?? this.getBranchCatalogKey()) !== this.getBranchCatalogKey()
+          || (roots && (filePath === null || !this.isFileInCurrentScope(filePath, roots)))) {
           continue;
         }
         const chunkId = getPendingChunkId(rawChunk);
@@ -7969,7 +8046,11 @@ export class Indexer {
     throwIfOperationAborted(options.signal);
     let database = initialState.database;
     const { readIssues } = initialState;
-    if (!opts.workingTree) this.requireReadableComponents(readIssues, "database");
+    if (!opts.workingTree) {
+      this.requireReadableComponents(readIssues, "database");
+      // Materializing a branch cannot repair an incompatible shared index.
+      if (!initialState.compatibility.compatible) throw new Error(initialState.compatibility.reason);
+    }
     const execFileAsync = promisify(execFile);
 
     let changedFiles: string[];

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Hybrid indexing no longer reuses a cached vector on the strength of identical source text alone. Reuse also requires matching embedding prompts, pooling weights and provider contract; batch packing and search preferences are not part of that contract.
+
+### Upgrade notes
+
+- Existing hybrid indexes use the old cache identity and need re-embedding. To retain a rollback path, build the new index at a separate location before switching clients. Structural indexes do not need re-embedding. Do not run different versions or incompatible embedding configurations against the same shared store.
+- Manual embedding retry refuses unverifiable saved prompts rather than submitting them. Reindex from current source with a compatible configuration. If a pre-upgrade global clear was interrupted, finish recovery with the originating version and settings before upgrading; the new version leaves its recovery marker intact.
+
 ## [0.40.2] - 2026-11-25
 
 ### Upgrade notes

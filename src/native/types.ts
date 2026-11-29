@@ -255,6 +255,7 @@ export interface ChunkMetadata {
   name?: string;
   language: string;
   hash: string;
+  embeddingKey?: string;
   documentLocation?: DocumentLocation;
   sourceText?: string;
   blameSha?: string;

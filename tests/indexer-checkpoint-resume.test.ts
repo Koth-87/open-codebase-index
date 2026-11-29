@@ -124,14 +124,25 @@ describe("indexer checkpoint resume", () => {
     embeddingModel: string;
     embeddingDimensions: number;
     embeddingStrategyVersion: string;
+    embeddingContract: string;
     compatibilityDecision: "compatible" | "embedding-strategy-mismatch" | "incompatible";
   } {
+    const db = Database.openReadOnly(path.join(indexDir, "codebase.db"));
+    let contract: string;
+    try {
+      const stored = db.getMetadata("index.embeddingContract");
+      if (!stored) throw new Error("Missing contract for interrupted clear fixture");
+      contract = stored;
+    } finally {
+      db.close();
+    }
     return {
       phase: "clearing",
       embeddingProvider: "custom",
       embeddingModel: model,
       embeddingDimensions: 8,
-      embeddingStrategyVersion: "2",
+      embeddingStrategyVersion: "3",
+      embeddingContract: contract,
       compatibilityDecision,
     };
   }
@@ -1272,7 +1283,10 @@ describe("indexer checkpoint resume", () => {
     fs.rmSync(tempHome, { recursive: true, force: true });
   });
 
-  it("cross-project clear recovery rejects a different embedding configuration", async () => {
+  it.each([
+    { title: "cross-project clear recovery rejects a different embedding configuration", legacy: false },
+    { title: "cross-project clear recovery retains a v2 lease with no provider contract", legacy: true },
+  ])("$title", async ({ legacy }) => {
     const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-home-"));
     vi.stubEnv("HOME", tempHome);
     vi.stubEnv("USERPROFILE", tempHome);
@@ -1294,12 +1308,14 @@ describe("indexer checkpoint resume", () => {
       recoveryProtocolVersion: 1,
       projectRoot: projectDir,
       scopedRoots: [canonicalPath(projectDir), canonicalPath(kbDir)],
-      clearRecovery: getClearRecoveryState("originating-model"),
+      clearRecovery: legacy
+        ? { ...getClearRecoveryState(), embeddingStrategyVersion: "2", embeddingContract: undefined }
+        : getClearRecoveryState("originating-model"),
     }));
 
     await expect(
       createGlobalIndexer(projectBDir, "checkpoint-test-model", kbDir).retryFailedBatches(),
-    ).rejects.toThrow("embedding configuration does not match the originating lease");
+    ).rejects.toThrow(legacy ? /v2|legacy|originating version/i : "embedding configuration does not match the originating lease");
 
     expect(fs.existsSync(path.join(indexDir, `indexing.lock.recovery.${token}`))).toBe(true);
     const db = Database.openReadOnly(path.join(indexDir, "codebase.db"));

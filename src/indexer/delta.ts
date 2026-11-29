@@ -1,4 +1,5 @@
 import * as path from "path";
+import { metadataHashes } from "./embedding-identity.js";
 import { existsSync, readFileSync, rmSync, mkdirSync } from "fs";
 
 import { Database, VectorStore, InvertedIndex, ChunkData, ChunkType } from "../native/index.js";
@@ -48,7 +49,7 @@ export async function buildDeltaIndexes(
       chunkType: (chunk.nodeType || "other") as ChunkType,
       name: chunk.name,
       language: chunk.language,
-      hash: chunk.contentHash,
+      ...metadataHashes(chunk.contentHash),
     });
 
     const chunkContent = getChunkContent(chunk);

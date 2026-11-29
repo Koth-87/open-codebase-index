@@ -45,6 +45,7 @@ export interface IndexLockClearRecoveryState {
   embeddingModel: string;
   embeddingDimensions: number;
   embeddingStrategyVersion: string;
+  embeddingContract?: string;
   compatibilityDecision: "compatible" | "embedding-strategy-mismatch" | "incompatible";
 }
 
@@ -140,6 +141,7 @@ function parseOwner(value: unknown): IndexLockOwner | null {
       || (recovery.embeddingDimensions ?? 0) <= 0
       || typeof recovery.embeddingStrategyVersion !== "string"
       || recovery.embeddingStrategyVersion.length === 0
+      || (recovery.embeddingContract !== undefined && typeof recovery.embeddingContract !== "string")
       || (
         recovery.compatibilityDecision !== "compatible"
         && recovery.compatibilityDecision !== "embedding-strategy-mismatch"

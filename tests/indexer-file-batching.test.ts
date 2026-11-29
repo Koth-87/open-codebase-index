@@ -7,9 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseConfig } from "../src/config/schema.js";
 import { readFailedBatchRecords } from "../src/indexer/failed-state-persistence.js";
 import { Indexer, type IndexProgress } from "../src/indexer/index.js";
+import { VectorStore } from "../src/native/index.js";
 
 function writeMultiBatchFixture(projectDir: string): void {
-  const sourceDir = path.join(projectDir, "src");
+  const sourceDir = path.join(projectDir, "common", "src");
   fs.mkdirSync(sourceDir, { recursive: true });
   fs.writeFileSync(
     path.join(sourceDir, "shared-early.ts"),
@@ -84,6 +85,12 @@ describe("bounded file-level indexing integration", () => {
 
   it("keeps progress cumulative and reuses duplicate embeddings across file batches", async () => {
     writeMultiBatchFixture(projectDir);
+    // The prompt includes the last two directories and filename, not the leading directory.
+    // Padding puts the twin in the second size-ordered file batch without changing its function.
+    const twinDir = path.join(projectDir, "copy", "common", "src");
+    fs.mkdirSync(twinDir, { recursive: true });
+    const early = fs.readFileSync(path.join(projectDir, "common/src/shared-early.ts"), "utf8");
+    fs.writeFileSync(path.join(twinDir, "shared-early.ts"), `${early}// ${"x".repeat(11_000)}\n`);
     const embeddedTexts: string[] = [];
     fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (
       _url: string | URL | Request,
@@ -108,7 +115,7 @@ describe("bounded file-level indexing integration", () => {
       .filter((entry) => entry.phase === "parsing" && entry.filesProcessed > 0)
       .map((entry) => entry.filesProcessed);
     expect(parsingFiles).toContain(64);
-    expect(parsingFiles.at(-1)).toBe(65);
+    expect(parsingFiles.at(-1)).toBe(66);
 
     const embeddingProgress = progress.filter((entry) => entry.phase === "embedding");
     expect(embeddingProgress.length).toBeGreaterThan(1);
@@ -120,7 +127,17 @@ describe("bounded file-level indexing integration", () => {
       totalChunks: stats.totalChunks,
     });
 
-    expect(embeddedTexts.filter((text) => text.includes("sharedAcrossBatches"))).toHaveLength(1);
+    const sharedInputs = embeddedTexts.filter((text) => text.includes("sharedAcrossBatches"));
+    expect(sharedInputs).toHaveLength(2);
+    const earlyInput = sharedInputs.find((text) => text.includes("in common/src/shared-early.ts\n"));
+    expect(earlyInput).toBeDefined();
+    expect(sharedInputs).toContain(earlyInput!.replace("shared-early.ts", "shared-late.ts"));
+    const store = new VectorStore(path.join(indexDir, "vectors"), 8);
+    store.loadStrict();
+    expect(store.getAllMetadata().filter(({ metadata }) => metadata.name === "sharedAcrossBatches")
+      .map(({ metadata }) => metadata.filePath).sort()).toEqual([
+      "common/src/shared-early.ts", "common/src/shared-late.ts", "copy/common/src/shared-early.ts",
+    ]);
     expect(stats.failedChunks).toBe(0);
     expect(stats.indexedChunks).toBe(stats.totalChunks);
   });

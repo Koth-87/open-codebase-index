@@ -134,7 +134,7 @@ Options:
   --config <path>        Explicit JSON config path
   --force                Rebuild index even if already up to date
   --estimate-only        Estimate indexing cost only
-  --dry-run              Parse only; report the exact embedding token total without indexing
+  --dry-run              Estimate tokens for prepared embedding inputs before cache reuse; do not index
   --verbose              Include detailed final index statistics
   --help                 Show this message
 

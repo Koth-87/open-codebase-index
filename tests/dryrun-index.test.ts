@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { parseConfig } from "../src/config/schema.js";
 import { Indexer } from "../src/indexer/index.js";
+import * as documents from "../src/documents/prepare.js";
 
 // dryRunCost() is the parse-only counterpart of index()/forceIndex(): it parses
 // the real file set with the same chunking path (parseFiles + fallback-to-text
@@ -73,8 +74,9 @@ describe("indexer dryRunCost", () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  function createIndexer(): Indexer {
+  function createIndexer(projectRoot = tempDir, options: { knowledgeBases?: string[]; exclude?: string[]; include?: string[] } = {}): Indexer {
     const config = parseConfig({
+      ...options,
       embeddingProvider: "ollama",
       embeddingModel: "nomic-embed-text",
       indexing: {
@@ -86,7 +88,7 @@ describe("indexer dryRunCost", () => {
         linesPerChunk: 3,
       },
     });
-    const indexer = new Indexer(tempDir, config, "opencode");
+    const indexer = new Indexer(projectRoot, config, "opencode");
     _indexers.push(indexer);
     return indexer;
   }
@@ -151,5 +153,78 @@ describe("indexer dryRunCost", () => {
     expect(stats.tokensUsed).toBe(dryRun.tokensToEmbed);
     // The oversized chunk split: more embedding requests than source chunks.
     expect(embeddingCalls.length).toBeGreaterThan(dryRun.chunksCount);
+  });
+
+  it("prepares only the last prompt for a duplicate source ID, matching the provider and catalog", async () => {
+    const indexer = createIndexer(tempDir, { include: ["**/alpha.ts"] });
+    const parse = documents.prepareDocuments;
+    // Vary just the parser label: same file, span and bytes, different prompt and token estimate.
+    const parser = vi.spyOn(documents, "prepareDocuments").mockImplementation(async (...args) => (await parse(...args)).map(file => ({
+      ...file,
+      chunks: file.chunks.flatMap(chunk => ["discardedLabelWithMuchLongerEmbeddingHeader", "alpha"].map(name => ({ ...chunk, name }))),
+    })));
+    const prepare = indexer["prepareIndexChunks"].bind(indexer);
+    const observed: { id: string; contentHash: string; texts: { text: string; tokenCount: number }[] }[] = [];
+    const preparation = vi.spyOn(indexer as unknown as { prepareIndexChunks: typeof prepare }, "prepareIndexChunks")
+      .mockImplementation(function* (...args) {
+        for (const chunk of prepare(...args)) {
+          observed.push(chunk);
+          yield chunk;
+        }
+      });
+    try {
+      const dry = await indexer.dryRunCost();
+      preparation.mockRestore(); // Observe only the dry run. Use the real writer as the oracle.
+      expect(embeddingCalls).toEqual([]);
+      expect((await indexer.getStatus()).indexed).toBe(false);
+
+      const writer = await indexer.forceIndex();
+      const db = indexer["database"]!;
+      const ids = db.getBranchChunkIds(indexer.getCurrentBranch());
+      expect(ids).toHaveLength(1);
+      const row = db.getChunk(ids[0])!;
+      expect(row).toMatchObject({ name: "alpha", filePath: "src/alpha.ts" });
+      expect(embeddingCalls).toHaveLength(1);
+      expect(embeddingCalls[0]).toContain('"alpha"');
+      expect(embeddingCalls[0]).not.toContain("discardedLabel");
+      expect(observed.flatMap(chunk => chunk.texts.map(input => input.text))).toEqual(embeddingCalls);
+      expect(observed.map(({ id, contentHash }) => [id, contentHash])).toEqual([[ids[0], row.contentHash]]);
+      expect(dry.chunksCount).toBe(writer.indexedChunks);
+      expect(dry.tokensToEmbed).toBe(Math.ceil(embeddingCalls[0].length / 4));
+    } finally {
+      preparation.mockRestore();
+      parser.mockRestore();
+    }
+  });
+
+  it("counts each admitted file once across overlapping and external KB roots, including files with no chunks", async () => {
+    const root = path.join(tempDir, "project");
+    const overlap = path.join(root, "docs");
+    const external = path.join(tempDir, "external");
+    fs.mkdirSync(overlap, { recursive: true });
+    fs.mkdirSync(external);
+    for (const [dir, name] of [[root, "primary"], [overlap, "shared"], [external, "remote"], [overlap, "excluded"], [external, "excluded"]]) {
+      fs.writeFileSync(path.join(dir, `${name}.ts`), `export function ${name}() { return 1; }`);
+    }
+    fs.writeFileSync(path.join(root, "empty.ts"), "");
+    const indexer = createIndexer(root, { knowledgeBases: [overlap, external], exclude: ["**/excluded.ts"], include: ["**/*.ts"] });
+    const dry = await indexer.dryRunCost();
+    expect(embeddingCalls).toEqual([]);
+    const writer = await indexer.forceIndex();
+    const db = indexer["database"]!;
+    const rows = () => db.getBranchChunkIds(indexer.getCurrentBranch()).sort().map(id => db.getChunk(id));
+    const before = rows();
+    expect(before.map(row => row?.filePath).sort()).toEqual(["primary.ts", "docs/shared.ts", path.join(external, "remote.ts")].sort());
+    expect(dry.filesCount).toBe(4);
+    expect(writer.totalFiles).toBe(dry.filesCount);
+    expect(dry.chunksCount).toBe(before.length);
+    expect(dry.tokensToEmbed).toBe(writer.tokensUsed);
+
+    // Change an indexed file: a subsequent estimate must see it without publishing it.
+    fs.writeFileSync(path.join(root, "primary.ts"), `export function changed() { return "${"x".repeat(100)}"; }`);
+    const requests = [...embeddingCalls];
+    expect((await indexer.dryRunCost()).tokensToEmbed).toBeGreaterThan(dry.tokensToEmbed);
+    expect(embeddingCalls).toEqual(requests);
+    expect(rows()).toEqual(before);
   });
 });

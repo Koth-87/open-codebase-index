@@ -133,7 +133,7 @@ import {
   prepareCallGraphRefresh,
   readLocalModuleResolutionState,
 } from "./call-graph-refresh.js";
-import { generatePreparedChunkId, PDF_EXTRACTION_VERSION, prepareDocument, prepareDocuments } from "../documents/prepare.js";
+import { generatePreparedChunkId, PDF_EXTRACTION_VERSION, prepareDocument, prepareDocuments, type PreparedDocument } from "../documents/prepare.js";
 import { PdfExtractionError } from "../documents/pdf.js";
 import {
   prepareScipTypeScriptEnrichment,
@@ -4709,11 +4709,11 @@ export class Indexer {
     };
   }
 
-  private discoverSourceFiles(
+  private async discoverSourceFiles(
     signal: IndexOperationOptions["signal"],
     heartbeat: IndexOperationOptions["heartbeat"],
   ): Promise<CollectFilesResult> {
-    return collectFiles(
+    const result = await collectFiles(
       this.materializedProjectRoot,
       [...this.config.include, ...this.config.additionalInclude],
       this.config.exclude,
@@ -4732,6 +4732,17 @@ export class Indexer {
       },
       this.config.indexing.includeIgnored ?? [],
     );
+    if (this.config.indexing.mode !== "structural" && this.config.knowledgeBases.length) {
+      // Each root has its own admission rules. Collapse overlap only after walking them all.
+      const seen = new Set<string>();
+      result.files = result.files.filter(({ path }) => {
+        const key = this.toStoredFilePath(path);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    }
+    return result;
   }
 
   async estimateCost(options: IndexOperationOptions = {}): Promise<CostEstimate> {
@@ -4743,95 +4754,93 @@ export class Indexer {
     return createCostEstimate(files, requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
   }
 
-  // Dry-run counterpart to index()/forceIndex(): parse the real file set and sum
-  // estimateTokens over the embedding text of every indexable chunk, without
-  // calling the embedding provider or writing to the index. Read-only and
-  // lock-free (mirrors estimateCost). The token sum is the exact value "Tokens
-  // used" climbs to for a force index (cache bypassed); for an incremental it is
-  // an upper bound because cached chunks are counted here but not re-embedded.
-  // Used by index_codebase(dryRun:true) to give a stable, monotonic progress
-  // denominator that matches the live "Tokens used" basis.
+  private async prepareIndexBatch<T extends Pick<ChangedFileDescriptor, "storedPath" | "materializedPath">>(
+    batch: readonly T[], signal?: AbortSignal,
+    onReadError?: (descriptor: T, error: unknown) => void,
+    onPrepareError?: (descriptor: T, error: unknown) => void,
+  ) {
+    const { linesPerChunk, maxChunksPerFile } = this.config.indexing;
+    const loaded = await Promise.all(batch.map(async (descriptor) => {
+      try {
+        return { descriptor, bytes: await fsPromises.readFile(descriptor.materializedPath) };
+      } catch (error) {
+        if (isOperationInterruption(error)) throw error;
+        onReadError?.(descriptor, error);
+        return null;
+      }
+    }));
+    const readable = loaded.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    const sources = readable.filter(({ descriptor }) => path.extname(descriptor.storedPath).toLowerCase() !== ".pdf");
+    const preparedSources = await prepareDocuments(
+      sources.map(({ descriptor, bytes }) => ({ path: descriptor.storedPath, bytes })),
+      linesPerChunk, signal, maxChunksPerFile, true,
+    );
+    const byPath = new Map(preparedSources.map((prepared) => [prepared.path, prepared]));
+    const entries = await Promise.all(readable.map(async ({ descriptor, bytes }) => {
+      try {
+        const prepared = path.extname(descriptor.storedPath).toLowerCase() === ".pdf"
+          ? await prepareDocument(descriptor.storedPath, bytes, linesPerChunk, signal, maxChunksPerFile)
+          : byPath.get(descriptor.storedPath);
+        if (!prepared) return null;
+        return { prepared, descriptor, sourceContent: prepared.kind === "source" ? bytes.toString("utf-8") : "" };
+      } catch (error) {
+        if (isOperationInterruption(error)) throw error;
+        onPrepareError?.(descriptor, error);
+        return null;
+      }
+    }));
+    throwIfOperationAborted(signal);
+    return entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+  }
+
+  private *prepareIndexChunks(parsed: PreparedDocument, sourceContent: string, maxChunkTokens: number, contract: string) {
+    const { fallbackToTextOnMaxChunks, maxChunksPerFile, linesPerChunk, semanticOnly } = this.config.indexing;
+    let chunks = parsed.chunks;
+    if (parsed.kind === "source" && fallbackToTextOnMaxChunks && !isMarkupFilePath(parsed.path) && chunks.length > maxChunksPerFile) {
+      chunks = parseFileAsText(parsed.path, sourceContent, linesPerChunk);
+    }
+    // Resolve source-ID ties before building prompts: parser labels can differ at identical coordinates.
+    const winners = deduplicateLastById(selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly).map((chunk) => ({
+      id: this.getPreparedChunkId(chunk.documentLocation
+        ? generatePreparedChunkId(parsed.path, chunk, hashContent)
+        : generateChunkId(parsed.path, chunk)),
+      chunk,
+    })));
+    const isStructural = this.config.indexing.mode === "structural";
+    for (const { id: sourceId, chunk } of winners) {
+      const sourceHash = generateChunkHash(chunk);
+      const texts = isStructural ? [] : createEmbeddingTexts(chunk, parsed.path, maxChunkTokens).map((text) => ({
+        text, tokenCount: estimateTokens(text),
+      }));
+      const contentHash = isStructural ? sourceHash : embeddingKey(sourceHash, contract, texts);
+      const id = isStructural ? sourceId : `${sourceId}_${contentHash.slice(-16)}`;
+      yield { id, chunk, sourceHash, texts, contentHash };
+    }
+  }
+
   async dryRunCost(options: IndexOperationOptions = {}): Promise<DryRunEstimate> {
     throwIfOperationAborted(options.signal);
-    const { configuredProviderInfo } = await this.ensureInitialized();
-    const maxChunkTokens = getSafeEmbeddingChunkTokenLimit(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+    const providerInfo = requireLoadedCapability(
+      this.config.indexing.mode === "structural" ? null : this.configuredProviderInfo ?? await resolveConfiguredEmbeddingProvider(this.config),
+      "embedding provider configuration",
+    );
+    const maxChunkTokens = getSafeEmbeddingChunkTokenLimit(providerInfo);
+    const contract = embeddingContract(providerInfo, this.config.embeddingFallback);
     const { files } = await this.discoverSourceFiles(options.signal, options.heartbeat);
 
     let filesCount = 0;
     let chunksCount = 0;
     let tokensToEmbed = 0;
-    // Parse in the same ordered batches as index() (fileBatchLimits) so the
-    // memory profile matches a real run. For each file: read, parse, apply the
-    // same fallback-to-text + maxChunksPerFile cap + selectIndexableChunks path,
-    // then sum estimateTokens over the embedding text (createEmbeddingTexts)
-    // — the identical basis the provider reports as "Tokens used".
     for (const batch of iterateOrderedFileBatches(files, (f) => f.size, this.fileBatchLimits)) {
       throwIfOperationAborted(options.signal);
-      const loadedEntries = await Promise.all(batch.map(async (f) => {
-        try {
-          const storedPath = this.toStoredFilePath(f.path);
-          const bytes = await fsPromises.readFile(f.path);
-          return { path: storedPath, bytes };
-        } catch (error) {
-          if (isOperationInterruption(error)) throw error;
-          // Unreadable file: index() records a parse failure and skips it.
-          return null;
-        }
-      }));
-      const readable = loadedEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-      const sourceEntries = readable.filter((entry) => path.extname(entry.path).toLowerCase() !== ".pdf");
-      const preparedSources = await prepareDocuments(
-        sourceEntries,
-        this.config.indexing.linesPerChunk,
-        options.signal,
-        this.config.indexing.maxChunksPerFile,
-      );
-      const sourceContentByPath = new Map(sourceEntries.map((entry) => [entry.path, Buffer.from(entry.bytes).toString("utf-8")]));
-      const preparedPdfs = (await Promise.all(readable
-        .filter((entry) => path.extname(entry.path).toLowerCase() === ".pdf")
-        .map(async (entry) => {
-          try {
-            return await prepareDocument(
-              entry.path,
-              entry.bytes,
-              this.config.indexing.linesPerChunk,
-              options.signal,
-              this.config.indexing.maxChunksPerFile,
-            );
-          } catch (error) {
-            if (isOperationInterruption(error)) throw error;
-            return null;
-          }
-        }))).filter((document): document is NonNullable<typeof document> => document !== null);
-      const preparedFiles = [...preparedSources, ...preparedPdfs];
-      filesCount += preparedFiles.length;
-      for (const parsed of preparedFiles) {
-        let chunksToProcess = parsed.chunks;
-        if (
-          parsed.kind === "source" &&
-          this.config.indexing.fallbackToTextOnMaxChunks &&
-          !isMarkupFilePath(parsed.path) &&
-          chunksToProcess.length > this.config.indexing.maxChunksPerFile
-        ) {
-          chunksToProcess = parseFileAsText(
-            parsed.path,
-            sourceContentByPath.get(parsed.path) ?? "",
-            this.config.indexing.linesPerChunk,
-          );
-        }
-        chunksToProcess = selectIndexableChunks(
-          chunksToProcess,
-          this.config.indexing.maxChunksPerFile,
-          this.config.indexing.semanticOnly,
-        );
-        for (const chunk of chunksToProcess) {
-          const texts = createEmbeddingTexts(chunk, parsed.path, maxChunkTokens);
-          // Count one per source chunk (matches stats.indexedChunks); a chunk may
-          // split into multiple embedding texts, which are summed into tokensToEmbed.
+      const entries = await this.prepareIndexBatch(batch.map((file) => ({
+        storedPath: this.toStoredFilePath(file.path), materializedPath: file.path,
+      })), options.signal);
+      filesCount += entries.length;
+      for (const { prepared, sourceContent } of entries) {
+        for (const { texts } of this.prepareIndexChunks(prepared, sourceContent, maxChunkTokens, contract)) {
           chunksCount += 1;
-          for (const text of texts) {
-            tokensToEmbed += estimateTokens(text);
-          }
+          for (const part of texts) tokensToEmbed += part.tokenCount;
         }
       }
     }
@@ -5399,51 +5408,17 @@ export class Indexer {
         throwIfOperationAborted(signal);
         const parseStartTime = performance.now();
         graphRefresh.beginParseBatch(descriptorBatch);
-        const loadedEntries = await Promise.all(descriptorBatch.map(async (descriptor) => {
-          try {
-            const bytes = await fsPromises.readFile(descriptor.materializedPath);
-            return { descriptor, bytes };
-          } catch (error) {
-            if (isOperationInterruption(error)) throw error;
+        const parsedFiles = await this.prepareIndexBatch(descriptorBatch, signal,
+          (descriptor, error) => {
             currentFileHashes.delete(descriptor.storedPath);
             stats.parseFailures.push(`${descriptor.storedPath}: ${getErrorMessage(error)}`);
-            return null;
-          }
-        }));
-        const readableEntries = loadedEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-        const sourceEntries = readableEntries.filter(({ descriptor }) => path.extname(descriptor.storedPath).toLowerCase() !== ".pdf");
-        const preparedSources = await prepareDocuments(
-          sourceEntries.map(({ descriptor, bytes }) => ({ path: descriptor.storedPath, bytes })),
-          this.config.indexing.linesPerChunk,
-          signal,
-          this.config.indexing.maxChunksPerFile,
-          true,
-        );
-        const preparedByPath = new Map(preparedSources.map((prepared) => [prepared.path, prepared]));
-        const preparedEntries = (await Promise.all(readableEntries.map(async ({ descriptor, bytes }) => {
-          try {
-            const prepared = path.extname(descriptor.storedPath).toLowerCase() === ".pdf"
-              ? await prepareDocument(
-                descriptor.storedPath,
-                bytes,
-                this.config.indexing.linesPerChunk,
-                signal,
-                this.config.indexing.maxChunksPerFile,
-              )
-              : preparedByPath.get(descriptor.storedPath);
-            if (!prepared) return null;
-            return { prepared, descriptor, sourceContent: prepared.kind === "source" ? Buffer.from(bytes).toString("utf-8") : "" };
-          } catch (error) {
-            if (isOperationInterruption(error)) throw error;
+          },
+          (descriptor, error) => {
             const diagnostic = error instanceof PdfExtractionError
               ? `[${error.details.code}] ${error.message}`
               : getErrorMessage(error);
             stats.parseFailures.push(`${descriptor.storedPath}: ${diagnostic}`);
-            return null;
-          }
-        }))).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-        throwIfOperationAborted(signal);
-        const parsedFiles = preparedEntries;
+          });
         const parseMs = performance.now() - parseStartTime;
         this.logger.recordFilesParsed(parsedFiles.length);
         this.logger.recordParseDuration(parseMs);
@@ -5472,38 +5447,7 @@ export class Indexer {
               : parsed.path);
           }
 
-          let chunksToProcess = parsed.chunks;
-          if (
-            parsed.kind === "source" &&
-            this.config.indexing.fallbackToTextOnMaxChunks &&
-            !isMarkupFilePath(parsed.path) &&
-            chunksToProcess.length > this.config.indexing.maxChunksPerFile
-          ) {
-            chunksToProcess = parseFileAsText(parsed.path, sourceContent, this.config.indexing.linesPerChunk);
-          }
-          chunksToProcess = selectIndexableChunks(
-            chunksToProcess,
-            this.config.indexing.maxChunksPerFile,
-            this.config.indexing.semanticOnly,
-          );
-
-          const chunksWithIds = deduplicateLastById(chunksToProcess.map((chunk) => ({
-            id: this.getPreparedChunkId(chunk.documentLocation
-              ? generatePreparedChunkId(parsed.path, chunk, hashContent)
-              : generateChunkId(parsed.path, chunk)),
-            chunk,
-          })));
-
-          for (const { id: sourceId, chunk } of chunksWithIds) {
-            const sourceHash = generateChunkHash(chunk);
-            const texts = isStructural ? [] : createEmbeddingTexts(chunk, parsed.path, maxChunkTokens).map((text) => ({
-              text,
-              tokenCount: estimateTokens(text),
-            }));
-            const contentHash = isStructural ? sourceHash : embeddingKey(sourceHash, contract, texts);
-            // Branch memberships point at a single shared row per ID. Equal source
-            // coordinates need not have equal parser labels (and hence prompts).
-            const id = isStructural ? sourceId : `${sourceId}_${contentHash.slice(-16)}`;
+          for (const { id, chunk, sourceHash, texts, contentHash } of this.prepareIndexChunks(parsed, sourceContent, maxChunkTokens, contract)) {
             const existingContentHash = existingChunks.get(id);
             const existingChunk = gitBlameEnabled ? database.getChunk(id) : null;
             const blame = gitBlameEnabled && !chunk.documentLocation && existingContentHash !== contentHash

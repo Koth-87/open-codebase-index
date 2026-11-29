@@ -15,7 +15,7 @@ export interface CostEstimate {
 // Result of a dry-run index_codebase pass: parse the real file set, build the
 // embedding text for every indexable chunk, and sum estimateTokens over those
 // texts without requesting embeddings or writing to the index. Provider
-// detection may still run as part of normal initialization (for ollama this
+// detection may still run to resolve the model configuration (for ollama this
 // contacts /api/tags and /api/show); no embeddings are requested and no writes
 // occur.
 //
@@ -24,12 +24,9 @@ export interface CostEstimate {
 // on the same basis (ollama counts ceil(len/4)); for providers that report a
 // server tokenizer count (OpenAI, Gemini, custom) it is only an estimate.
 //
-// For a matching provider and a project-scoped force index, the force pass
-// clears its own cached embeddings, so the live counter climbs to this sum. A
-// force index on a shared global index can reuse cached embeddings from other
-// projects, and an incremental index counts cached chunks that are not
-// re-embedded; in both cases the dry-run value is an upper bound.
+// Measures prepared inputs, before cache reuse, retries, or provider failures.
 export interface DryRunEstimate {
+  // Prepared documents, including documents that produced no winning chunks.
   filesCount: number;
   chunksCount: number;
   tokensToEmbed: number;
@@ -111,7 +108,7 @@ export function formatCostEstimate(estimate: CostEstimate): string {
 export function formatDryRunEstimate(estimate: DryRunEstimate): string {
   return `Dry run: parsed the file set to measure the embedding workload. No embedding requests were made and the index was not changed.
 
-  Files to embed:   ${estimate.filesCount.toLocaleString()}
+  Files to embed:   ${estimate.filesCount.toLocaleString()} (prepared files, including those with zero chunks)
   Chunks to embed:  ${estimate.chunksCount.toLocaleString()}
   Tokens to embed:  ${estimate.tokensToEmbed.toLocaleString()}
 
@@ -120,12 +117,10 @@ matches the live "Tokens used" counter only for providers that report usage on t
 same basis (ollama); for providers that report a server tokenizer count (OpenAI,
 Gemini, custom) it is only an estimate.
 
-For a matching provider and a project-scoped force index, the force pass clears its
-own cached embeddings, so the live counter climbs to this number. A force index on a
-shared global index can reuse cached embeddings from other projects, and an
-incremental index counts cached chunks that are not re-embedded; in both cases this
-number is an upper bound on the live counter, so a progress percent against this
-total tops out below 100%.
+This measures prepared inputs before reuse. Even a clean force index can reuse an
+embedding prepared earlier in the run; incremental and shared indexes can also
+reuse existing embeddings. With the same token accounting and no retries, this
+number is an upper bound on the embedding workload.
 `;
 }
 

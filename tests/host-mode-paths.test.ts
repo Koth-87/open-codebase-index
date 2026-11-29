@@ -4,6 +4,7 @@ import * as path from "path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadMergedConfig } from "../src/config/merger.js";
+import { parseConfig } from "../src/config/schema.js";
 import {
   resolveGlobalConfigPath,
   resolveGlobalIndexPath,
@@ -42,6 +43,20 @@ describe("host-aware path resolution", () => {
     fs.writeFileSync(path.join(worktreeDir, ".git"), `gitdir: ${worktreeGitDir}\n`);
     fs.writeFileSync(path.join(worktreeGitDir, "HEAD"), "ref: refs/heads/feature/x/y\n");
     fs.writeFileSync(path.join(worktreeGitDir, "commondir"), "../..\n");
+  });
+
+  it("merges purpose hints independently of embedding batch limits", () => {
+    const globalPath = resolveGlobalConfigPath("codex");
+    const projectPath = resolveWritableProjectConfigPath(mainRepoDir, "codex");
+    fs.mkdirSync(path.dirname(globalPath), { recursive: true });
+    fs.mkdirSync(path.dirname(projectPath), { recursive: true });
+    fs.writeFileSync(globalPath, JSON.stringify({ embedding: { batch: { maxBatchItems: 4 }, enrichment: { purposeHints: false } } }));
+    fs.writeFileSync(projectPath, JSON.stringify({ embedding: { batch: { maxBatchTokens: 256 } } }));
+    const merged = () => parseConfig(loadMergedConfig(mainRepoDir, "codex")).embedding;
+    expect(merged()).toMatchObject({ batch: { maxBatchItems: 4, maxBatchTokens: 256 }, enrichment: { purposeHints: false } });
+    fs.writeFileSync(projectPath, JSON.stringify({ embedding: { enrichment: { purposeHints: true } } }));
+    expect(merged().batch).toMatchObject({ maxBatchItems: 4 });
+    expect(merged()).not.toMatchObject({ enrichment: { purposeHints: false } });
   });
 
   it("inherits, replaces and disables the global embedding fallback", () => {

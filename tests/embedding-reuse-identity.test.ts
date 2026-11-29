@@ -21,6 +21,7 @@ describe("persisted embedding reuse identity", () => {
   let rejectRequests: boolean;
   let baseUrl: string;
   let maxBatchSize: number;
+  let purposeHints: boolean | undefined;
 
   beforeEach(() => {
     temp = fs.mkdtempSync(path.join(os.tmpdir(), "embedding-identity-"));
@@ -30,12 +31,13 @@ describe("persisted embedding reuse identity", () => {
     rejectRequests = false;
     baseUrl = "http://localhost:11434/v1";
     maxBatchSize = 8;
+    purposeHints = undefined;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const { input } = JSON.parse(String(init?.body)) as { input: string[] };
       inputs.push(...input);
       if (rejectRequests) return new Response("fixture failure", { status: 400 });
       return Response.json({
-        data: input.map((text) => ({ embedding: text.includes("shared/beta/probe.py") ? [0, 1] : [1, 0] })),
+        data: input.map((text) => ({ embedding: /shared\/beta\/probe\.py|password handling|React hooks/.test(text) ? [0, 1] : [1, 0] })),
         usage: { total_tokens: input.length },
       });
     });
@@ -55,7 +57,9 @@ describe("persisted embedding reuse identity", () => {
   async function withIndexer<T>(run: (indexer: Indexer) => Promise<T>) {
     const config = parseConfig({
       scope: "project",
+      additionalInclude: ["**/*.svg", "**/*.xml"],
       embeddingProvider: "custom",
+      ...(purposeHints === undefined ? {} : { embedding: { enrichment: { purposeHints } } }),
       customProvider: { baseUrl, maxBatchSize, model: "identity-test", dimensions: 2 },
       indexing: { watchFiles: false, retries: 0, retryDelayMs: 1 },
     });
@@ -86,6 +90,107 @@ describe("persisted embedding reuse identity", () => {
       expect(hit.score, file).toBeCloseTo(1);
     }
   }
+
+  describe("purpose hints", () => {
+    const mixed = "def hash_value(value: int) -> int:\n    return value";
+    const fixtures = {
+      "Shape.cs": "class Shape { public int GetHashSet(int effect) { return effect; } }",
+      "mixed.py": mixed,
+      "plain.py": "def double(value: int) -> int:\n    return value * 2",
+      "point.cs": "class Point { public int X; }",
+      "data.xml": "<entry>hash effect</entry>",
+      "icon.svg": '<svg xmlns="http://www.w3.org/2000/svg"><text>hash effect</text></svg>',
+    };
+
+    it("reopens incrementally and replaces only vectors whose provider input changed", async () => {
+      for (const [file, text] of Object.entries(fixtures)) writeSource(file, text);
+      const original = await index();
+      const published = () => {
+        const store = new VectorStore(path.join(indexPath, "vectors"), 2);
+        store.loadStrict();
+        return store.getAllMetadata().map(({ key, metadata }) => {
+          const { embeddingKey, ...source } = metadata;
+          const scores = [[1, 0], [0, 1]].map(axis => {
+            const [hit] = store.search(axis, 1, [key]);
+            expect(hit?.id).toBe(key);
+            return hit.score;
+          });
+          return { key, source, embeddingKey, scores };
+        }).sort((a, b) => a.key.localeCompare(b.key));
+      };
+      const before = published();
+      for (const file of Object.keys(fixtures)) {
+        expect(original.some(text => text.includes(`in ${file}\n`)), file).toBe(true);
+        expect(before.some(row => row.source.filePath === file), file).toBe(true);
+      }
+      expect(original.find(text => text.includes("in Shape.cs"))).toMatch(/Purpose: .*password handling.*React hooks/);
+      expect(original.find(text => text.includes("in mixed.py"))).toContain("Purpose: hash_value(value) -> int, password handling");
+      expect(original.find(text => text.includes("in plain.py"))).toContain("Purpose: double(value) -> int\n");
+      for (const text of original.filter(text => /in (point.cs|data.xml|icon.svg)\n/.test(text))) expect(text).not.toContain("Purpose:");
+
+      purposeHints = true;
+      expect(await index()).toEqual([]);
+      purposeHints = false;
+      const changed = original.filter(text => /password handling|React hooks/.test(text));
+      const replacement = await index();
+      expect(replacement.sort()).toEqual(changed.map(text => text
+        .replace(/^Purpose: password handling, React hooks\n/m, "")
+        .replace(", password handling\n", "\n")).sort());
+      const after = published();
+      expect(after).toHaveLength(before.length);
+      const changedRows = before.filter(row => ["Shape.cs", "mixed.py"].includes(row.source.filePath));
+      expect(changedRows).toHaveLength(changed.length);
+      for (const row of before) {
+        if (!changedRows.includes(row)) {
+          expect(after).toContainEqual(row); // Same ID, raw source metadata and vector.
+          continue;
+        }
+        expect(after.some(current => current.key === row.key)).toBe(false);
+        const matches = after.filter(current => current.source.filePath === row.source.filePath);
+        expect(matches).toHaveLength(1);
+        expect(matches[0].source).toEqual(row.source);
+        expect(row.scores[1]).toBeCloseTo(1);
+        expect(matches[0].scores[0]).toBeCloseTo(1);
+      }
+      expect(await index()).toEqual([]);
+      expect(published()).toEqual(after);
+
+      // A cold writer must send the exact same bytes for all the skipped controls.
+      indexPath = path.join(temp, "cold-disabled");
+      expect((await index()).sort()).toEqual([...original.filter(text => !changed.includes(text)), ...replacement].sort());
+      expect(published()).toEqual(after);
+    });
+
+    it.each([undefined, false])("dry run counts actual provider input with purposeHints=%s", async flag => {
+      writeSource("mixed.py", mixed);
+      purposeHints = flag;
+      const dry = await withIndexer(i => i.dryRunCost());
+      expect(inputs).toEqual([]);
+      const texts = await index();
+      expect(texts).toHaveLength(1);
+      expect(dry.tokensToEmbed).toBe(Math.ceil(texts[0].length / 4));
+      expect(texts[0].includes("password handling")).toBe(flag !== false);
+    });
+
+    it("does not replay pending enriched input after a toggle", async () => {
+      writeSource("mixed.py", mixed);
+      rejectRequests = true;
+      expect((await withIndexer(i => i.index())).failedChunks).toBe(1);
+      const [obsolete] = inputs.splice(0);
+      expect(obsolete).toContain(", password handling\n");
+      purposeHints = false;
+      rejectRequests = false;
+      try {
+        await withIndexer(i => i.retryFailedBatches());
+      } catch (error) {
+        expect(String(error)).toMatch(/reindex|index_codebase|index again/i);
+      }
+      expect(inputs).not.toContain(obsolete);
+      expect((await withIndexer(i => i.index())).failedChunks).toBe(0);
+      expect(inputs).toEqual([obsolete.replace(", password handling\n", "\n")]);
+      expectVectors([["mixed.py", [1, 0]]]);
+    });
+  });
 
   it("embeds identical source again when its effective header changes", async () => {
     writeSource(alpha);

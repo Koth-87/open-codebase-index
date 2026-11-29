@@ -206,6 +206,7 @@ export interface EmbeddingBatchConfig {
 }
 
 export interface EmbeddingConfig {
+  enrichment?: { purposeHints?: boolean };
   /** Embedding request batching options. Applied when one of the configured embedding
    * endpoints is Ollama, primary or fallback replica; ignored otherwise. */
   batch?: EmbeddingBatchConfig;
@@ -229,8 +230,7 @@ export interface CodebaseIndexConfig {
   customProvider?: CustomProviderConfig;
   /** One compatible replica, tried after an eligible primary failure. False disables inheritance. */
   embeddingFallback?: EmbeddingFallbackConfig | false;
-  /** Embedding request shape options (e.g. batch sizes). Applied when one of the configured
-   * embedding endpoints is Ollama, primary or fallback replica; ignored otherwise. */
+  /** Prompt enrichment and provider-specific request batching. */
   embedding?: EmbeddingConfig;
   scope: IndexScope;
   /** Absolute directory for the index, replacing the scope's default location. */
@@ -542,7 +542,18 @@ export function parseConfig(raw: unknown): ParsedCodebaseIndexConfig {
     };
   }
 
-  const rawEmbedding = (input.embedding && typeof input.embedding === "object" ? input.embedding : {}) as Record<string, unknown>;
+  if (input.embedding !== undefined && (!input.embedding || typeof input.embedding !== "object" || Array.isArray(input.embedding))) {
+    throw new Error("embedding must be an object.");
+  }
+  const rawEmbedding = (input.embedding ?? {}) as Record<string, unknown>;
+  const enrichment = rawEmbedding.enrichment;
+  if (enrichment !== undefined && (!enrichment || typeof enrichment !== "object" || Array.isArray(enrichment))) {
+    throw new Error("embedding.enrichment must be an object.");
+  }
+  const purposeHints = enrichment && "purposeHints" in enrichment ? enrichment.purposeHints : undefined;
+  if (purposeHints !== undefined && typeof purposeHints !== "boolean") {
+    throw new Error("embedding.enrichment.purposeHints must be a boolean.");
+  }
   const rawEmbeddingBatch = (rawEmbedding.batch && typeof rawEmbedding.batch === "object" ? rawEmbedding.batch : null) as Record<string, unknown> | null;
   const embeddingMaxBatchItems = typeof rawEmbeddingBatch?.maxBatchItems === "number"
     && Number.isFinite(rawEmbeddingBatch.maxBatchItems)
@@ -560,6 +571,9 @@ export function parseConfig(raw: unknown): ParsedCodebaseIndexConfig {
         },
       }
     : {};
+
+  // Omission keeps the legacy parsed shape and enables hints by default.
+  if (purposeHints !== undefined) embedding.enrichment = { purposeHints };
 
   return {
     embeddingProvider,

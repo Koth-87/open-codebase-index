@@ -1952,13 +1952,17 @@ export class Indexer {
     return `index.embeddingStrategyVersion.${projectIdentityHash}`;
   }
 
+  private get purposeHints(): boolean {
+    return this.config.embedding?.enrichment?.purposeHints ?? true;
+  }
+
   private fileSelectionProof(contract: string, catalogIdentity = this.getBranchCatalogIdentity()): string {
     const indexing = this.config.indexing;
     // Global catalogs share one file-hash map. A sibling's completed file (or
     // partial checkpoint) is not proof of membership in this catalog.
     const catalog = this.config.scope === "global" ? this.getBranchCatalogKeyFor(catalogIdentity) : null;
     return hashContent(JSON.stringify([contract, catalog, indexing.linesPerChunk, indexing.maxChunksPerFile,
-      indexing.semanticOnly, indexing.fallbackToTextOnMaxChunks]));
+      indexing.semanticOnly, indexing.fallbackToTextOnMaxChunks, ...(this.purposeHints ? [] : ["purposeHints:false"])]));
   }
 
   private getProjectForceReembedMetadataKey(projectIdentityHash = this.projectIdentityHash): string {
@@ -2815,7 +2819,7 @@ export class Indexer {
           continue;
         }
 
-        const normalized = normalizeFailedBatch({ ...batch, chunks: [rawChunk] }, maxChunkTokens);
+        const normalized = normalizeFailedBatch({ ...batch, chunks: [rawChunk] }, maxChunkTokens, this.purposeHints);
         const chunk = normalized?.chunks[0];
         if (!chunk || chunk.contentHash !== embeddingKey(hashContent(chunk.content), contract, chunk.texts)
           || chunk.metadata.embeddingKey !== chunk.contentHash || chunk.metadata.hash !== hashContent(chunk.content)) {
@@ -4809,7 +4813,7 @@ export class Indexer {
     const isStructural = this.config.indexing.mode === "structural";
     for (const { id: sourceId, chunk } of winners) {
       const sourceHash = generateChunkHash(chunk);
-      const texts = isStructural ? [] : createEmbeddingTexts(chunk, parsed.path, maxChunkTokens).map((text) => ({
+      const texts = isStructural ? [] : createEmbeddingTexts(chunk, parsed.path, maxChunkTokens, this.purposeHints).map((text) => ({
         text, tokenCount: estimateTokens(text),
       }));
       const contentHash = isStructural ? sourceHash : embeddingKey(sourceHash, contract, texts);
@@ -5088,6 +5092,22 @@ export class Indexer {
     const unchangedFilePaths = new Set<string>();
     const currentFileHashes = new Map<string, string>();
     const currentStoredFilePaths = new Set(files.map((file) => this.toStoredFilePath(file.path)));
+    // The failure journal and file cache are checkpointed separately. Even a
+    // current cache entry cannot vouch for a queued prompt from another run.
+    const staleRetryPaths = new Set<string>();
+    if (!isStructural) {
+      for (const batch of this.loadSerializedFailedBatches()) {
+        for (const chunk of batch.chunks) {
+          const file = getPendingChunkFilePath(chunk);
+          const owner = pendingCatalog(chunk);
+          if (!file || !currentStoredFilePaths.has(file) || (owner !== undefined && owner !== branchCatalogKey)) continue;
+          if (owner !== branchCatalogKey || !chunk || typeof chunk !== "object" || !("fileProof" in chunk)
+            || chunk.fileProof !== this.fileHashCache.get(file)) {
+            staleRetryPaths.add(file);
+          }
+        }
+      }
+    }
     const graphRefresh = await prepareCallGraphRefresh({
       config: this.config,
       materializedRoot: this.materializedProjectRoot,
@@ -5165,6 +5185,7 @@ export class Indexer {
 
       if (
         cachedHashMatches
+        && !staleRetryPaths.has(storedPath)
         && !inMigrationScope
         && !needsCallGraphStorageMigration
         && !needsCallGraphRefresh

@@ -50,7 +50,7 @@ export function createPendingChunkStorageText(texts: PendingChunk["texts"]): str
   return `${primaryText}\n\n... [split into ${texts.length} parts for embedding]`;
 }
 
-export function normalizePendingChunk(rawChunk: unknown, maxChunkTokens?: number): PendingChunk | null {
+export function normalizePendingChunk(rawChunk: unknown, maxChunkTokens?: number, purposeHints = true): PendingChunk | null {
   if (!rawChunk || typeof rawChunk !== "object") {
     return null;
   }
@@ -101,7 +101,7 @@ export function normalizePendingChunk(rawChunk: unknown, maxChunkTokens?: number
       };
       const filePath = typeof metadata.filePath === "string" ? metadata.filePath : "unknown";
       texts.push(
-        ...createEmbeddingTexts(rebuiltChunk, filePath, maxChunkTokens).map((text) => ({
+        ...createEmbeddingTexts(rebuiltChunk, filePath, maxChunkTokens, purposeHints).map((text) => ({
           text,
           tokenCount: estimateTokens(text),
         }))
@@ -148,9 +148,9 @@ export function pendingCatalog(raw: unknown): string | undefined {
   return raw && typeof raw === "object" && "catalogKey" in raw && typeof raw.catalogKey === "string" ? raw.catalogKey : undefined;
 }
 
-export function normalizeFailedBatch(batch: SerializedFailedBatch, maxChunkTokens?: number): FailedBatch | null {
+export function normalizeFailedBatch(batch: SerializedFailedBatch, maxChunkTokens?: number, purposeHints = true): FailedBatch | null {
   const chunks = batch.chunks
-    .map((chunk) => normalizePendingChunk(chunk, maxChunkTokens))
+    .map((chunk) => normalizePendingChunk(chunk, maxChunkTokens, purposeHints))
     .filter((chunk): chunk is PendingChunk => chunk !== null);
 
   if (chunks.length === 0) {

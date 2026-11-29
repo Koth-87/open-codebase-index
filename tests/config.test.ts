@@ -565,10 +565,14 @@ describe("config schema", () => {
       });
     });
 
+    it.each(["false", 0, null])("rejects non-boolean purpose hints (%j)", invalid => {
+      expect(() => parseConfig({ embedding: { enrichment: { purposeHints: invalid } } })).toThrow(/purposeHints/i);
+    });
+
     describe("embedding.batch config", () => {
-      it("defaults to an empty embedding config when no batch knobs are set", () => {
+      it("leaves batching unset when no batch knobs are set", () => {
         const config = parseConfig({});
-        expect(config.embedding).toEqual({});
+        expect(config.embedding.batch).toBeUndefined();
       });
 
       it("parses maxBatchItems and maxBatchTokens", () => {
@@ -595,14 +599,14 @@ describe("config schema", () => {
         const config = parseConfig({
           embedding: { batch: { maxBatchItems: "32", maxBatchTokens: true } },
         } as unknown as Parameters<typeof parseConfig>[0]);
-        expect(config.embedding).toEqual({});
+        expect(config.embedding.batch).toBeUndefined();
       });
 
       it("ignores Infinity and NaN so they cannot defeat batch splitting", () => {
         const config = parseConfig({
           embedding: { batch: { maxBatchItems: Infinity, maxBatchTokens: NaN } },
         } as unknown as Parameters<typeof parseConfig>[0]);
-        expect(config.embedding).toEqual({});
+        expect(config.embedding.batch).toBeUndefined();
       });
     });
 

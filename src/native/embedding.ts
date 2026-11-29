@@ -9,7 +9,7 @@ export function estimateTokens(text: string): number {
   return Math.ceil(text.length / CHARS_PER_TOKEN);
 }
 
-function getEmbeddingHeaderParts(chunk: CodeChunk, filePath: string): string[] {
+function getEmbeddingHeaderParts(chunk: CodeChunk, filePath: string, purposeHints: boolean): string[] {
   const parts: string[] = [];
 
   const fileName = filePath.split("/").pop() || filePath;
@@ -74,7 +74,7 @@ function getEmbeddingHeaderParts(chunk: CodeChunk, filePath: string): string[] {
 
   const semanticHints = chunk.chunkType === "element"
     ? []
-    : extractSemanticHints(chunk.name || "", chunk.content);
+    : extractSemanticHints(chunk.name || "", chunk.content, purposeHints);
   if (semanticHints.length > 0) {
     parts.push(`Purpose: ${semanticHints.join(", ")}`);
   }
@@ -124,8 +124,9 @@ export function createEmbeddingTexts(
   chunk: CodeChunk,
   filePath: string,
   maxChunkTokens = MAX_SINGLE_CHUNK_TOKENS,
+  purposeHints = true,
 ): string[] {
-  const headerParts = getEmbeddingHeaderParts(chunk, filePath);
+  const headerParts = getEmbeddingHeaderParts(chunk, filePath, purposeHints);
   const headerLength = buildEmbeddingText(headerParts, "", 1, 9).length;
   const maxContentChars = Math.max(1, maxChunkTokens * CHARS_PER_TOKEN - headerLength);
   const segments = splitOversizedContent(chunk.content, maxContentChars);
@@ -143,8 +144,9 @@ export function createEmbeddingText(
   chunk: CodeChunk,
   filePath: string,
   maxChunkTokens = MAX_SINGLE_CHUNK_TOKENS,
+  purposeHints = true,
 ): string {
-  const text = createEmbeddingTexts(chunk, filePath, maxChunkTokens)[0];
+  const text = createEmbeddingTexts(chunk, filePath, maxChunkTokens, purposeHints)[0];
   if (!text) {
     return "";
   }
@@ -190,15 +192,16 @@ export function createDynamicBatches<T extends { text: string; tokenCount?: numb
   return batches;
 }
 
-function extractSemanticHints(name: string, content: string): string[] {
+function extractSemanticHints(name: string, content: string, purposeHints: boolean): string[] {
   const hints: string[] = [];
-  const combined = `${name} ${content}`.toLowerCase();
 
   const signature = extractFunctionSignature(content);
   if (signature) {
     hints.push(signature);
   }
+  if (!purposeHints) return hints;
 
+  const combined = `${name} ${content}`.toLowerCase();
   const patterns: Array<[RegExp, string]> = [
     [/auth|login|logout|signin|signout|credential/i, "authentication"],
     [/password|hash|bcrypt|argon/i, "password handling"],

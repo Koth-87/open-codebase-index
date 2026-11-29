@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `embedding.enrichment.purposeHints` can disable speculative categories in document embeddings while retaining signatures and source context. The default preserves existing prompts. A normal incremental index applies a change, reusing vectors for unchanged inputs.
+
 ### Fixed
 
 - Partial project `embedding` settings retain unrelated global batch limits. MCP knowledge-base operations launched with `--config` use the selected file and its index settings instead of switching to the host configuration.

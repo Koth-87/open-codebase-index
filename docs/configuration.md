@@ -58,6 +58,20 @@ This changes earlier whole-section replacement behavior for the five ordinary se
 }
 ```
 
+## Embedding enrichment
+
+Set `embedding.enrichment.purposeHints` to `false` to omit inferred categories such as `password handling` or `React hooks` from document embedding inputs. The default is `true`, which preserves existing inputs. Only JSON booleans are accepted. This setting merges independently of `embedding.batch`.
+
+```json
+{
+  "embedding": { "enrichment": { "purposeHints": false } }
+}
+```
+
+Disabling hints keeps the source text, file and language context, declaration kind and name, and any signature the existing extractor recognizes. A signature can still appear on a `Purpose:` line: retaining that label avoids changing an input that already contained only the signature. XML and SVG element inputs never use these hints. The option does not add new language-specific metadata or affect structural-only indexing.
+
+After changing the setting, run a normal incremental index for each affected catalog. The indexer revisits files to compare the resulting inputs; compatible unchanged inputs reuse their vectors. A force rebuild is not required to toggle hints on an index already using the current embedding identity.
+
 ## Embedding providers
 
 Supported values:

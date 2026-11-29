@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Partial project `embedding` settings retain unrelated global batch limits. MCP knowledge-base operations launched with `--config` use the selected file and its index settings instead of switching to the host configuration.
+
 - Hybrid dry runs count the same winning chunks as the writer, including when parser labels share a source ID or a file is admitted through overlapping knowledge bases. Token estimates describe prepared inputs before embedding reuse.
 
 - Hybrid indexing no longer reuses a cached vector on the strength of identical source text alone. Reuse also requires matching embedding prompts, pooling weights and provider contract; batch packing and search preferences are not part of that contract.

@@ -1,11 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import * as path from "node:path";
 
 import type { ParsedCodebaseIndexConfig } from "../../config/schema.js";
 import type { HostMode } from "../../config/host.js";
 import { resolveProjectIndexPath } from "../../config/paths.js";
 import { MCP_SERVER_CURRENT_NAME } from "../../identity-catalog.js";
 import { getPackageVersion } from "../../package-metadata.js";
-import { getRuntimeConfigForProject } from "../../tools/operation-runtime.js";
+import { getRuntimeConfigForProject, releaseExplicitTools } from "../../tools/operation-runtime.js";
 import { registerMcpPrompts } from "./register-prompts.js";
 import { registerMcpTools } from "./register-tools.js";
 import { McpRuntimeDiagnostics } from "./runtime-diagnostics.js";
@@ -28,6 +29,7 @@ import {
 } from "../../utils/auto-index.js";
 
 const mcpWorkerReferences = new Map<string, number>();
+const liveConfigs = new Map<string, { root: string; file?: string; references: number }>();
 const mcpWorkerTeardowns = new Map<string, Promise<void>>();
 const mcpOrderedShutdownMarkers = new WeakMap<McpServer, () => Promise<void>>();
 
@@ -125,7 +127,16 @@ export function createMcpServer(
   projectRoot: string,
   config: ParsedCodebaseIndexConfig,
   host: HostMode,
+  configPath?: string,
 ): McpServer {
+  const key = getBackgroundWorkerProjectKey(projectRoot, host);
+  configPath = configPath === undefined ? undefined : path.resolve(configPath);
+  const root = path.resolve(projectRoot);
+  const context = liveConfigs.get(key) ?? { root, file: configPath, references: 0 };
+  // Do not conflate symlink anchors: relative KBs (notably ../ paths) can differ.
+  if (context.file !== configPath || (configPath !== undefined && context.root !== root)) {
+    throw new Error("Independent MCP configs for the same project and host require separate processes.");
+  }
   const server = new McpServer({
     name: MCP_SERVER_CURRENT_NAME,
     version: getPackageVersion(),
@@ -133,7 +144,7 @@ export function createMcpServer(
     instructions: getServerInstructions(host),
   });
 
-  initializeTools(projectRoot, config, host, { preserveManagedWorker: true });
+  initializeTools(projectRoot, config, host, { preserveManagedWorker: true, configPath });
   const diagnostics = new McpRuntimeDiagnostics(() => {
     const runtimeConfig = getRuntimeConfigForProject(projectRoot, host);
     return resolveProjectIndexPath(projectRoot, runtimeConfig.scope, host, runtimeConfig.indexPath);
@@ -150,6 +161,14 @@ export function createMcpServer(
       : Promise.resolve();
     return stopCoordinationPromise;
   };
+  let released = false;
+  const releaseContext = () => {
+    if (released) return;
+    released = true;
+    if (--context.references !== 0) return;
+    liveConfigs.delete(key);
+    if (configPath !== undefined) releaseExplicitTools(projectRoot, host, configPath);
+  };
   const markOrderedShutdown = (): Promise<void> => diagnostics.markOrderedShutdown();
   mcpOrderedShutdownMarkers.set(server, markOrderedShutdown);
   const closeProtocol = server.server.close.bind(server.server);
@@ -165,6 +184,8 @@ export function createMcpServer(
         await closeProtocol();
       } catch (error: unknown) {
         protocolError = error;
+      } finally {
+        releaseContext();
       }
       const errors = preparationResults
         .filter((result): result is PromiseRejectedResult => result.status === "rejected")
@@ -181,6 +202,7 @@ export function createMcpServer(
   server.server.onclose = () => {
     onServerClose?.();
     void Promise.allSettled([markOrderedShutdown(), stopCoordination()]).then((results) => {
+      releaseContext();
       for (const result of results) {
         if (result.status === "rejected") {
           console.error("[codebase-index] Failed to stop MCP background worker after transport close:", result.reason);
@@ -197,5 +219,7 @@ export function createMcpServer(
 
   registerMcpPrompts(server);
 
+  context.references++;
+  liveConfigs.set(key, context);
   return server;
 }

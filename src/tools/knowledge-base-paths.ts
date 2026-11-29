@@ -44,7 +44,7 @@ export function hasMatchingKnowledgeBasePath(
   projectRoot: string,
 ): boolean {
   const normalizedInput = path.normalize(inputPath);
-  return knowledgeBases.some((kb) => normalizeKnowledgeBasePath(kb, projectRoot) === normalizedInput);
+  return knowledgeBases.some((kb) => normalizeKnowledgeBasePath(kb.trim(), projectRoot) === normalizedInput);
 }
 
 export function findKnowledgeBasePathIndex(
@@ -52,8 +52,6 @@ export function findKnowledgeBasePathIndex(
   inputPath: string,
   projectRoot: string,
 ): number {
-  const normalizedInput = path.normalize(inputPath);
-  return knowledgeBases.findIndex(
-    (kb) => path.normalize(kb) === normalizedInput || normalizeKnowledgeBasePath(kb, projectRoot) === normalizedInput
-  );
+  const normalizedInput = normalizeKnowledgeBasePath(inputPath.trim(), projectRoot);
+  return knowledgeBases.findIndex((kb) => normalizeKnowledgeBasePath(kb.trim(), projectRoot) === normalizedInput);
 }

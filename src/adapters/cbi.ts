@@ -6,7 +6,8 @@ import type { HostMode } from "../config/host.js";
 import type { executeIndexStatus } from "../tools/execute-common.js";
 
 import { parseHostMode } from "../config/host.js";
-import { loadConfigFile } from "../config/merger.js";
+import { loadConfigFile, loadMergedConfig } from "../config/merger.js";
+import { selectedConfigFile } from "../tools/config-state.js";
 import { parseConfig } from "../config/schema.js";
 import { resolveDefaultProjectRoot } from "../git/index.js";
 import type { WorkspaceStatusResult } from "../tools/workspace-status.js";
@@ -31,7 +32,7 @@ export interface CbiDeps {
     filePath?: string,
   ) => Promise<Result>;
   runWorkspaceStatus?: (repoSpecs: string[], cwd: string, host: HostMode) => Promise<WorkspaceStatusResult>;
-  initializeRuntimeForConfig?: (projectRoot: string, config: ReturnType<typeof parseConfig>, host: HostMode) => void;
+  initializeRuntimeForConfig?: typeof import("../tools/operation-runtime.js").initializeTools;
   readConfigFile?: (filePath: string) => unknown;
   printStdout?: TextSink;
   printStderr?: TextSink;
@@ -159,12 +160,12 @@ export function parseCbiCommandArgs(command: string, args: string[], cwd: string
 }
 
 async function initializeFromConfig(args: CbiCommandArgs, deps: CbiDeps): Promise<void> {
-  if (!args.config) return;
-  const rawConfig = (deps.readConfigFile ?? loadConfigFile)(args.config);
+  if (!args.config && !selectedConfigFile(args.project, args.host)) return;
+  const rawConfig = args.config ? (deps.readConfigFile ?? loadConfigFile)(args.config) : loadMergedConfig(args.project, args.host);
   if (rawConfig === null) throw new Error(`Config file not found: ${args.config}`);
   // Native code runtime is only loaded for an explicit code command, never history/status/clear.
   const { initializeTools } = await import("../tools/operation-runtime.js");
-  (deps.initializeRuntimeForConfig ?? initializeTools)(args.project, parseConfig(rawConfig), args.host);
+  (deps.initializeRuntimeForConfig ?? initializeTools)(args.project, parseConfig(rawConfig), args.host, { configPath: args.config });
 }
 
 const defaultSearch = async (projectRoot: string | undefined, host: HostMode, query: string, limit: number): Promise<Result> => {

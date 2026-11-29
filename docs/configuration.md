@@ -26,10 +26,12 @@ Git project indexes store file-change and retry state in `file-hashes.<branch-ha
 
 Global configuration is the base; project configuration takes precedence before engine defaults are applied.
 
-- `indexing`, `search`, `debug`, `effectivenessMetrics`, and `mcp` merge field by field. Nested objects, including `indexing.gitBlame` and `indexing.scipTypeScript`, merge recursively. Omitted fields and empty objects retain global values; explicit values such as `false` and `0` override them.
+- `embedding`, `indexing`, `search`, `debug`, `effectivenessMetrics`, and `mcp` merge field by field. For example, setting `embedding.batch.maxBatchItems` in the project retains a global `embedding.batch.maxBatchTokens`. Nested objects, including `indexing.gitBlame` and `indexing.scipTypeScript`, merge recursively. Omitted fields and empty objects retain global values; explicit values such as `false` and `0` override them.
 - Arrays inside these settings replace the global array, including an explicit empty array. For example, `"indexing": { "includeIgnored": [] }` clears inherited ignored-path inclusions.
 - `customProvider`, `embeddingFallback`, and `reranker` remain whole-object replacements when supplied by the project. Credentials and omitted endpoint settings are not copied into a replacement object. `"embeddingFallback": false` still disables an inherited replica.
 - Top-level `knowledgeBases` and `additionalInclude` arrays are union-merged and deduplicated. Top-level `include` and `exclude` arrays replace their global counterparts. Other fields retain project-over-global replacement behavior.
+
+For an MCP server launched with `--config <file>`, that file is used **instead of** the global/project merge. A relative `--config` argument is resolved from the launch directory; relative knowledge-base entries still resolve from the project root. KB list, add, and remove use the selected file, and subsequent indexing uses its storage settings. A missing or malformed explicit file is an error, not a reason to switch to host defaults. Use separate processes for simultaneous servers with different explicit configurations for the same project and host.
 
 For example, with this global configuration:
 

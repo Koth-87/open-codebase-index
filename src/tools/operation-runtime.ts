@@ -11,7 +11,7 @@ import {
   type EffectivenessMetricEvent,
 } from "../utils/effectiveness-metrics.js";
 import { countContextTokens } from "./utils.js";
-import { loadRuntimeConfig } from "./config-state.js";
+import { loadRuntimeConfig, projectConfigKey, selectConfigFile, selectedConfigFile } from "./config-state.js";
 import { raceWithOperationSignal, throwIfOperationAborted } from "../utils/operation-control.js";
 
 export type IndexerCacheKey = `${HostMode}::${string}`;
@@ -24,6 +24,7 @@ export type IndexBusyResult = { kind: "busy"; text: string };
 
 interface InitializeToolsOptions {
   preserveManagedWorker?: boolean;
+  configPath?: string;
 }
 
 export function getIndexBusyResult(error: unknown): IndexBusyResult | null {
@@ -62,7 +63,7 @@ export function getProjectRoot(projectRoot: string | undefined, host: HostMode):
 }
 
 export function getIndexerCacheKey(projectRoot: string, host: HostMode): IndexerCacheKey {
-  return `${host}::${projectRoot}`;
+  return projectConfigKey(projectRoot, host);
 }
 
 export function rawEffectivenessMetricsEnabled(rawConfig: unknown): boolean {
@@ -139,14 +140,28 @@ export function initializeTools(
   host: HostMode,
   options: InitializeToolsOptions = {},
 ): void {
-  defaultProjectRoots.set(host, projectRoot);
   const key = getIndexerCacheKey(projectRoot, host);
+  if (isBackgroundWorkerManaged(projectRoot, host) && selectedConfigFile(projectRoot, host) !== options.configPath) {
+    throw new Error("A different config already owns this project's worker. Use a separate process for independent configs.");
+  }
+  defaultProjectRoots.set(host, projectRoot);
   if (options.preserveManagedWorker === true && isBackgroundWorkerManaged(projectRoot, host) && indexerCache.has(key)) {
     // A later in-process server must not replace state owned by the worker.
     return;
   }
+  // A first-use construction failure still needs its selected config for retries
+  // and opt-in diagnostics. Never pair a replacement config with an old indexer.
+  try {
+    indexerCache.set(key, new Indexer(projectRoot, config, host));
+  } catch (error) {
+    if (!indexerCache.has(key)) {
+      selectConfigFile(projectRoot, host, options.configPath);
+      configCache.set(key, config);
+    }
+    throw error;
+  }
+  selectConfigFile(projectRoot, host, options.configPath);
   configCache.set(key, config);
-  indexerCache.set(key, new Indexer(projectRoot, config, host));
   configureAutoIndex(projectRoot, host, config, () => getOrCreateIndexer(projectRoot, host), {
     preserveManagedWorker: options.preserveManagedWorker,
     synchronizeBackgroundWorker: false,
@@ -155,6 +170,15 @@ export function initializeTools(
 
 export function getSharedIndexer(host: HostMode): Indexer {
   return getIndexerForProject(undefined, host);
+}
+
+export function releaseExplicitTools(projectRoot: string, host: HostMode, file: string): void {
+  if (selectedConfigFile(projectRoot, host) !== file || isBackgroundWorkerManaged(projectRoot, host)) return;
+  const key = getIndexerCacheKey(projectRoot, host);
+  selectConfigFile(projectRoot, host);
+  configCache.delete(key);
+  indexerCache.delete(key);
+  if (defaultProjectRoots.get(host) === projectRoot) defaultProjectRoots.delete(host);
 }
 
 export function getIndexerForProject(projectRoot: string | undefined, host: HostMode): Indexer {
@@ -177,8 +201,9 @@ export function refreshIndexerForDirectory(
   config: ParsedCodebaseIndexConfig = parseConfig(loadRuntimeConfig(projectRoot, host)),
 ): ParsedCodebaseIndexConfig {
   const key = getIndexerCacheKey(projectRoot, host);
+  const indexer = new Indexer(projectRoot, config, host);
   configCache.set(key, config);
-  indexerCache.set(key, new Indexer(projectRoot, config, host));
+  indexerCache.set(key, indexer);
   configureAutoIndex(projectRoot, host, config, () => getOrCreateIndexer(projectRoot, host), {
     synchronizeBackgroundWorker: true,
   });

@@ -2,7 +2,8 @@ import { realpathSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseHostMode, type HostMode } from "../../config/host.js";
-import { loadConfigFile, loadMergedConfig } from "../../config/merger.js";
+import { loadMergedConfig } from "../../config/merger.js";
+import { loadRequiredConfigFile } from "../../tools/config-state.js";
 import { resolveDefaultProjectRoot } from "../../git/index.js";
 
 export interface CliArgs {
@@ -27,8 +28,10 @@ export function parseArgs(argv: string[]): CliArgs {
       mcpIdleTimeout = Number(value);
     } else if (argv[i] === "--project" && argv[i + 1]) {
       project = path.resolve(argv[++i]);
-    } else if (argv[i] === "--config" && argv[i + 1]) {
-      config = path.resolve(argv[++i]);
+    } else if (argv[i] === "--config" || argv[i].startsWith("--config=")) {
+      const value = argv[i] === "--config" ? argv[++i] : argv[i].slice("--config=".length);
+      if (!value || value.startsWith("--")) throw new Error("--config requires a value.");
+      config = path.resolve(value);
     } else if (argv[i] === "--host" && argv[i + 1]) {
       host = parseHostMode(argv[++i]);
     } else if (argv[i] === "--host") {
@@ -40,7 +43,7 @@ export function parseArgs(argv: string[]): CliArgs {
 }
 
 export function loadCliRawConfig(args: CliArgs): unknown {
-  return args.config ? loadConfigFile(args.config) : loadMergedConfig(args.project, args.host);
+  return args.config !== undefined ? loadRequiredConfigFile(args.config) : loadMergedConfig(args.project, args.host);
 }
 
 export function isCliEntrypoint(moduleUrl: string, argvPath: string | undefined): boolean {

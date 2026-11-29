@@ -448,8 +448,8 @@ export function registerMcpTools(server: McpServer, runtime: McpServerRuntime): 
     TOOL_NAME.ADD_KNOWLEDGE_BASE,
     "Add a folder as a knowledge base to the semantic search index. The folder is indexed "
       + "alongside the project code on the next index run. Provide an absolute path or a path "
-      + "relative to the project root. The path is written to the project-local host config of "
-      + "this MCP server (under the server project root), not to a user-global config, and the "
+      + "relative to the project root. The path is written to the explicit --config file, or "
+      + "to the project-local host config when no file was selected, and the "
       + "index is refreshed. Git blame metadata is collected only for files in the project git "
       + "repo; knowledge-base files outside the repo remain searchable by content but have no "
       + "blame. A knowledge base that appears in list_knowledge_bases but was inherited from a "
@@ -467,7 +467,7 @@ export function registerMcpTools(server: McpServer, runtime: McpServerRuntime): 
   registerMcpTool(server, runtime,
     TOOL_NAME.LIST_KNOWLEDGE_BASES,
     "List the configured knowledge base folders that the index includes alongside the project "
-      + "code. The list is the union of project-local and user-global knowledge bases; each entry "
+      + "code. The list comes from the explicit --config file or, by default, the union of project-local and user-global knowledge bases; each entry "
       + "shows the resolved path and whether it exists.",
     {},
     async (_args, control) => {
@@ -480,10 +480,10 @@ export function registerMcpTools(server: McpServer, runtime: McpServerRuntime): 
   registerMcpTool(server, runtime,
     TOOL_NAME.REMOVE_KNOWLEDGE_BASE,
     "Remove a knowledge base folder from the semantic search index and refresh the index. The "
-      + "path must match a project-local configured path exactly. Knowledge bases inherited from "
+      + "path must match an entry in the explicit --config file or the project-local config. Knowledge bases inherited from "
       + "a user-global config are not removable by this tool.",
     {
-      path: z.string().describe("Path of the knowledge base to remove (must match a project-local configured path exactly)"),
+      path: z.string().describe("Configured knowledge base to remove (absolute or relative to the project root)"),
     },
     async (args, control) => {
       await runOperationPhase(control, "updating_config");

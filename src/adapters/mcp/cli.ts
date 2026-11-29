@@ -22,6 +22,7 @@ import {
 import { loadConfigFile, loadMergedConfig } from "../../config/merger.js";
 import { getIndexerForProject } from "../../tools/operations.js";
 import { initializeTools } from "../../tools/operation-runtime.js";
+import { selectedConfigFile } from "../../tools/config-state.js";
 import { executeIndexCodebase } from "../../tools/execute-common.js";
 import { hasProjectMarker } from "../../utils/files.js";
 import { BackgroundWorkerStopError, isBackgroundWorkerBusy, stopBackgroundWorker } from "../../utils/background-worker.js";
@@ -229,7 +230,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
   const rawConfig = loadCliRawConfig(args);
   const config = parseConfig(rawConfig);
 
-  const server = createMcpServer(args.project, config, args.host);
+  const server = createMcpServer(args.project, config, args.host, args.config);
   const transport = new StdioServerTransport();
   let shutdownPromise: Promise<number> | undefined;
   let startupComplete = false;
@@ -394,7 +395,7 @@ interface CliIndexCommandDeps {
     args: SharedIndexCodebaseArgs,
     onProgress?: (title: string, metadata: Record<string, unknown>) => void,
   ) => Promise<{ text: string; isError?: boolean }>;
-  initializeRuntimeForConfig?: (projectRoot: string, parsedConfig: ReturnType<typeof parseConfig>, host: HostMode) => void;
+  initializeRuntimeForConfig?: typeof initializeTools;
   readCliConfigFile?: (filePath: string) => unknown;
   printStdout?: (text: string) => void;
   printStderr?: (text: string) => void;
@@ -443,7 +444,9 @@ export async function handleIndexCommand(
       if (rawConfig === null) {
         throw new Error(`Config file not found: ${parsedArgs.config}`);
       }
-      initializeRuntimeForConfig(parsedArgs.project, parseConfig(rawConfig), parsedArgs.host);
+      initializeRuntimeForConfig(parsedArgs.project, parseConfig(rawConfig), parsedArgs.host, { configPath: parsedArgs.config });
+    } else if (selectedConfigFile(parsedArgs.project, parsedArgs.host)) {
+      initializeRuntimeForConfig(parsedArgs.project, parseConfig(loadMergedConfig(parsedArgs.project, parsedArgs.host)), parsedArgs.host);
     }
 
     const indexArgs: SharedIndexCodebaseArgs = {

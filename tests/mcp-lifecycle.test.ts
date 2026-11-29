@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import * as path from "node:path";
 
 import { parseConfig } from "../src/config/schema.js";
+import { selectedConfigFile } from "../src/tools/config-state.js";
 import { createMcpServer } from "../src/mcp-server.js";
 import {
   configCache,
@@ -175,6 +177,30 @@ describe("MCP automatic indexing lifecycle", () => {
     await second.close();
     expect(backgroundWorkerMocks.stopBackgroundWorker).toHaveBeenCalledTimes(1);
     expect(backgroundWorkerMocks.stopBackgroundWorker).toHaveBeenCalledWith(projectRoot, "codex");
+  });
+
+  it("rejects a different config until the last server using the selected file closes", async () => {
+    const root = path.resolve("/tmp/mcp-config-guard");
+    const config = safeProjectConfig();
+    const first = createMcpServer(root, config, "codex", `${root}/./first.json`);
+    const second = createMcpServer(root, config, "codex", path.join(root, "first.json"));
+    const owner = getIndexerForProject(root, "codex");
+    try {
+      await first.close();
+      expect(() => createMcpServer(root, config, "codex")).toThrow(/separate processes/);
+      expect(() => createMcpServer(root, config, "codex", `${root}/second.json`)).toThrow(/separate processes/);
+      expect(getIndexerForProject(root, "codex")).toBe(owner);
+    } finally {
+      await Promise.all([first.close(), second.close()]);
+    }
+    expect(selectedConfigFile(root, "codex")).toBeUndefined();
+    expect(indexerCache.has(getIndexerCacheKey(root, "codex"))).toBe(false);
+    const implicit = createMcpServer(root, config, "codex");
+    try {
+      expect(getIndexerForProject(root, "codex")).not.toBe(owner);
+    } finally {
+      await implicit.close();
+    }
   });
 
   it("restarts shared coordination when a replacement server joins during teardown", async () => {

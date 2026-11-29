@@ -6,6 +6,7 @@ import type { HostMode } from "./host.js";
 import { resolveInheritedKnowledgeBaseEntries } from "./rebase.js";
 
 const PROJECT_OVERRIDE_KEYS = [
+  "embedding",
   "embeddingProvider",
   "customProvider",
   "embeddingFallback",
@@ -26,6 +27,7 @@ const MERGE_ARRAY_KEYS = ["knowledgeBases", "additionalInclude"] as const;
 type ProjectOverrideKey = (typeof PROJECT_OVERRIDE_KEYS)[number];
 
 const MERGE_OBJECT_KEYS: readonly ProjectOverrideKey[] = [
+  "embedding",
   "indexing",
   "search",
   "debug",

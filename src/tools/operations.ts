@@ -1,12 +1,11 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "fs";
 import * as path from "path";
 import { parseConfig } from "../config/schema.js";
-import { getHostProjectConfigRelativePath } from "../config/paths.js";
 import type { HostMode } from "../config/host.js";
 import type { CallEdgeData, PathHopData, SymbolData } from "../native/index.js";
 import { Indexer } from "../indexer/index.js";
 import { summarizeCallGraphCoverage } from "../indexer/call-graph-coverage.js";
-import { findKnowledgeBasePathIndex, hasMatchingKnowledgeBasePath, resolveKnowledgeBasePath } from "./knowledge-base-paths.js";
+import { findKnowledgeBasePathIndex, hasMatchingKnowledgeBasePath, resolveKnowledgeBasePath, serializeConfigPathValue } from "./knowledge-base-paths.js";
 import { buildCodeCommunitiesResult } from "./format-communities.js";
 import {
   buildArchitectureContext,
@@ -48,7 +47,7 @@ import {
   getAutoIndexStatus,
   runCoordinatedIndex,
 } from "../utils/auto-index.js";
-import { getConfigPath, loadEditableConfig, loadRuntimeConfig, saveConfig } from "./config-state.js";
+import { getConfigPath, loadEditableConfig, loadRuntimeConfig, saveConfig, selectedConfigFile } from "./config-state.js";
 import {
   AutoIndexRetrievalUnavailableError,
   ensureAutoIndexReadyForRetrieval,
@@ -1070,7 +1069,7 @@ export function addKnowledgeBase(
     return `Knowledge base already configured: ${normalizedPath}`;
   }
 
-  knowledgeBases.push(normalizedPath);
+  knowledgeBases.push(selectedConfigFile(root, host) ? serializeConfigPathValue(normalizedPath, root) : normalizedPath);
   config.knowledgeBases = knowledgeBases;
   saveConfig(root, config, host);
   refreshIndexerForDirectory(root, host);
@@ -1085,6 +1084,7 @@ export function addKnowledgeBase(
 export function listKnowledgeBases(projectRoot: string | undefined, host: HostMode): string {
   const root = getProjectRoot(projectRoot, host);
   const config = loadRuntimeConfig(root, host);
+  if (selectedConfigFile(root, host)) parseConfig(config);
   const knowledgeBases: string[] = Array.isArray(config.knowledgeBases) ? (config.knowledgeBases as string[]) : [];
 
   if (knowledgeBases.length === 0) {
@@ -1114,8 +1114,7 @@ export function listKnowledgeBases(projectRoot: string | undefined, host: HostMo
     result += "\n";
   }
 
-  const hasHostConfig = existsSync(path.join(root, getHostProjectConfigRelativePath(host)));
-  if (hasHostConfig) {
+  if (existsSync(getConfigPath(root, host))) {
     result += `
 Config sources: 1 file(s).`;
   }

@@ -152,6 +152,7 @@ describe("worktree fallback (issue #60)", () => {
     const globalConfigPath = path.join(tempDir, ".config", "opencode", "codebase-index.json");
     fs.mkdirSync(path.dirname(globalConfigPath), { recursive: true });
     fs.writeFileSync(globalConfigPath, JSON.stringify({
+      embedding: { batch: { maxBatchItems: 16, maxBatchTokens: 4096 } },
       indexing: {
         autoIndex: false,
         maxFileSize: 200000,
@@ -167,6 +168,7 @@ describe("worktree fallback (issue #60)", () => {
       mcp: { stallTimeoutMs: 5000 },
     }));
     fs.writeFileSync(path.join(mainRepoDir, ".opencode", "codebase-index.json"), JSON.stringify({
+      embedding: { batch: { maxBatchItems: 8 } },
       embeddingProvider: "custom",
       customProvider: { baseUrl: "http://localhost:11434/v1", model: "mock-model", dimensions: 8 },
       indexing: {
@@ -185,6 +187,7 @@ describe("worktree fallback (issue #60)", () => {
     }));
 
     const config = parseConfig(loadMergedConfig(worktreeDir, "opencode"));
+    expect(config.embedding.batch).toEqual({ maxBatchItems: 8, maxBatchTokens: 4096 });
     expect(config.indexing).toMatchObject({
       autoIndex: false,
       maxFileSize: 200000,

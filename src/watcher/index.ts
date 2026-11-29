@@ -3,7 +3,7 @@ import type { HostMode } from "../config/host.js";
 import type { Indexer } from "../indexer/index.js";
 
 import { parseConfig } from "../config/schema.js";
-import { loadConfigFile } from "../config/merger.js";
+import { loadRequiredConfigFile } from "../tools/config-state.js";
 import { isGitRepo } from "../git/index.js";
 import { refreshIndexerForDirectory } from "../tools/operations.js";
 import { configureAutoIndex, requestBackgroundIndex } from "../utils/auto-index.js";
@@ -48,8 +48,9 @@ export function createWatcherWithIndexer(
   };
 
   fileWatcher.start(async (changes) => {
+    if (stopped) return;
     if (fileWatcher.hasProjectConfigChange(changes)) {
-      const explicitConfig = options.configPath ? parseConfig(loadConfigFile(options.configPath)) : undefined;
+      const explicitConfig = options.configPath ? parseConfig(loadRequiredConfigFile(options.configPath)) : undefined;
       const refreshedConfig = refreshIndexerForDirectory(projectRoot, host, explicitConfig);
       if (refreshedConfig) {
         configureAutoIndex(projectRoot, host, refreshedConfig, getIndexer, {
@@ -65,6 +66,7 @@ export function createWatcherWithIndexer(
   if (isGitRepo(projectRoot)) {
     gitWatcher = new GitHeadWatcher(projectRoot);
     gitWatcher.start(async (oldBranch, newBranch) => {
+      if (stopped) return;
       const indexer = getIndexer();
       indexer.refreshBranchInfo();
       indexer.getLogger().branch("info", "Branch changed", {

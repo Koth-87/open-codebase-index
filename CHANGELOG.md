@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A project can register its own catalog in a shared index even if another project already indexed its primary source files as a knowledge base. A sibling's file cache no longer spuriously requires an embedding-strategy rebuild.
+- **Interrupted embedding strategy publication**: Publish the embedding strategy, and complete a pending project re-embed, in the SQLite transaction that commits the hybrid catalog. An interruption after that commit no longer leaves current vectors reported as a legacy strategy that only a forced re-embed could clear. A forced global recovery of a project with no embeddable chunks now completes its re-embed instead of keeping the pending marker.
 - **Auxiliary config watcher recovery**: Deliver confirmed external config deletions after switching to polling, even when the project's source ignore file is temporarily unreadable.
 - **Evaluation sweeps**: Preserve fixed search overrides on axes that are not swept.
 - **Call paths**: Report only chains supported by resolved calls in the branch call graph. Unresolved call sites remain available as direct evidence.

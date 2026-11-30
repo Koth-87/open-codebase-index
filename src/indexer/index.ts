@@ -4567,6 +4567,33 @@ export class Indexer {
     }
   }
 
+  /**
+   * Publish the embedding strategy of hybrid catalog data inside the write
+   * transaction that commits it. Absent strategy metadata on stored data reads
+   * as a legacy strategy, so it must not lag the catalog commit. A forced
+   * project re-embed completes in the same transaction: the strategy precedes
+   * the removal of the pending marker, and an incomplete run only records that
+   * its catalog was committed.
+   */
+  private publishCommittedEmbeddingStrategy(
+    database: Database,
+    forcedReembed: "none" | "complete" | "incomplete",
+  ): void {
+    if (this.config.scope !== "global") {
+      database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
+      return;
+    }
+    if (forcedReembed !== "incomplete") {
+      database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+    }
+    if (forcedReembed !== "none") {
+      database.setMetadata(this.getProjectMigrationFinalizedMetadataKey(), "true");
+    }
+    if (forcedReembed === "complete") {
+      database.deleteMetadata(this.getProjectForceReembedMetadataKey());
+    }
+  }
+
   private saveScipTypeScriptMetadata(): void {
     if (!this.database || this.scipTypeScriptState === null) return;
     this.database.setMetadata(
@@ -6074,6 +6101,8 @@ export class Indexer {
         if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
         saveFilePolicies();
         this.saveBranchCommit(database, indexedCommit);
+        // No in-scope chunk remains under a pending forced re-embed: it is complete.
+        if (!isStructural) this.publishCommittedEmbeddingStrategy(database, forceScopedReembed ? "complete" : "none");
         if (isStructural) this.saveIndexMetadata(null);
         else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
         this.indexCompatibility = { compatible: true };
@@ -6126,6 +6155,12 @@ export class Indexer {
       if (!isStructural) requireLoadedCapability(store, "vector store").save();
       if (!isStructural) this.saveInvertedIndex(invertedIndex);
       saveFilePolicies();
+      if (!isStructural) {
+        this.publishCommittedEmbeddingStrategy(
+          database,
+          !forceScopedReembed ? "none" : failedForcedChunkIds.size === 0 ? "complete" : "incomplete",
+        );
+      }
       if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
       throwIfOperationAborted(signal);
       database.commitWriteTransaction();
@@ -6160,12 +6195,6 @@ export class Indexer {
       }
 
       stats.durationMs = Date.now() - startTime;
-      if (forceScopedReembed && failedForcedChunkIds.size === 0) {
-        database.deleteMetadata(this.getProjectForceReembedMetadataKey());
-      }
-      if (forceScopedReembed) {
-        database.setMetadata(this.getProjectMigrationFinalizedMetadataKey(), "true");
-      }
       saveBranchMigrationVersions(database, migrationSuffix);
       if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
       if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
@@ -7557,8 +7586,22 @@ export class Indexer {
       const migrationFinalized =
         database.getMetadata(this.getProjectMigrationFinalizedMetadataKey()) === "true";
       if (migrationFinalized) {
-        database.deleteMetadata(this.getProjectForceReembedMetadataKey());
-        this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+        // Complete the forced re-embed atomically with its strategy publication.
+        database.beginWriteTransaction();
+        try {
+          this.publishCommittedEmbeddingStrategy(database, "complete");
+          this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+          database.commitWriteTransaction();
+        } catch (error) {
+          try {
+            database.rollbackWriteTransaction();
+          } catch (rollbackError) {
+            this.logger.error("Failed to roll back forced re-embed completion", {
+              error: getErrorMessage(rollbackError),
+            });
+          }
+          throw error;
+        }
         this.indexCompatibility = { compatible: true };
       }
     }

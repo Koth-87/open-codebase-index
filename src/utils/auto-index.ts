@@ -306,6 +306,7 @@ class AutoIndexCoordinator {
   private activeProviderError: ProviderRequestError | undefined;
   private activeHasIndependentOwner = false;
   private readonly manualProgressListeners = new Map<symbol, (progress: IndexProgress) => void>();
+  private readonly diagnosticConsumers = new Set<symbol>();
   private readonly manualPhaseListeners = new Map<symbol, NonNullable<
     NonNullable<Parameters<Indexer["index"]>[1]>["setPhase"]
   >>();
@@ -413,11 +414,13 @@ class AutoIndexCoordinator {
     heartbeat?: () => void | Promise<void>,
     onProviderError?: NonNullable<Parameters<Indexer["index"]>[1]>["onProviderError"],
     setPhase?: NonNullable<Parameters<Indexer["index"]>[1]>["setPhase"],
+    diagnostics?: boolean,
   ): Promise<CoordinatedIndexResult> {
     const attach = async (): Promise<CoordinatedIndexResult> => {
       throwIfOperationAborted(signal);
       const consumerId = Symbol("manual-index-consumer");
       this.manualConsumerIds.add(consumerId);
+      if (diagnostics) this.diagnosticConsumers.add(consumerId);
       if (onProgress) this.manualProgressListeners.set(consumerId, onProgress);
       if (setPhase) this.manualPhaseListeners.set(consumerId, setPhase);
       if (heartbeat) this.manualHeartbeatListeners.set(consumerId, heartbeat);
@@ -434,6 +437,7 @@ class AutoIndexCoordinator {
         if (detached) return;
         detached = true;
         this.manualConsumerIds.delete(consumerId);
+        this.diagnosticConsumers.delete(consumerId);
         this.manualProgressListeners.delete(consumerId);
         this.manualPhaseListeners.delete(consumerId);
         this.manualHeartbeatListeners.delete(consumerId);
@@ -710,6 +714,8 @@ class AutoIndexCoordinator {
           setPhase: setOperationPhase,
           heartbeat: heartbeatOperation,
           onProviderError: reportProviderError,
+          ...(this.diagnosticConsumers.size && [...this.diagnosticConsumers].some(id => this.activeManualConsumerIds.has(id))
+            ? { diagnostics: true } : {}),
         });
         this.throwIfCancelled(controller.signal);
         if (request.source === "startup" || request.source === "retrieval") {
@@ -1094,6 +1100,7 @@ export function runCoordinatedIndex(
   heartbeat?: () => void | Promise<void>,
   onProviderError?: NonNullable<Parameters<Indexer["index"]>[1]>["onProviderError"],
   setPhase?: NonNullable<Parameters<Indexer["index"]>[1]>["setPhase"],
+  diagnostics?: boolean,
 ): Promise<CoordinatedIndexResult> | null {
   return getCoordinator(projectRoot, host)?.requestManual(
     force,
@@ -1102,6 +1109,7 @@ export function runCoordinatedIndex(
     heartbeat,
     onProviderError,
     setPhase,
+    diagnostics,
   ) ?? null;
 }
 

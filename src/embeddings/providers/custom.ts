@@ -34,11 +34,12 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
     return batches;
   }
 
-  private async embedRequest(texts: string[], options?: EmbeddingRequestOptions): Promise<EmbeddingBatchResult> {
+  private async embedRequest(texts: string[], options?: EmbeddingRequestOptions): Promise<Required<EmbeddingBatchResult>> {
     if (texts.length === 0) {
       return {
         embeddings: [],
         totalTokensUsed: 0,
+        tokenUsage: { reported: 0, estimated: 0 },
       };
     }
 
@@ -111,9 +112,16 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
             this.modelInfo.dimensions,
           );
 
+          const reported = data.usage?.total_tokens;
+          if (reported != null && (!Number.isSafeInteger(reported) || reported < 0)) {
+            throw new ProviderRequestError({ kind: "malformed_response", retryable: true,
+              message: "Custom embedding provider returned an invalid token count." });
+          }
+          const estimated = reported == null ? texts.reduce((sum, t) => sum + Math.ceil(t.length / 4), 0) : 0;
           return {
             embeddings,
-            totalTokensUsed: data.usage?.total_tokens ?? texts.reduce((sum, t) => sum + Math.ceil(t.length / 4), 0),
+            totalTokensUsed: reported ?? estimated,
+            tokenUsage: { reported: reported ?? 0, estimated },
           };
         }
 
@@ -163,17 +171,21 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
     const requestBatches = this.splitIntoRequestBatches(texts);
     const embeddings: number[][] = [];
     let totalTokensUsed = 0;
+    const tokenUsage = { reported: 0, estimated: 0 };
 
     for (const batch of requestBatches) {
       throwIfOperationAborted(options?.signal);
       const result = await this.embedRequest(batch, options);
       embeddings.push(...result.embeddings);
       totalTokensUsed += result.totalTokensUsed;
+      tokenUsage.reported += result.tokenUsage.reported;
+      tokenUsage.estimated += result.tokenUsage.estimated;
     }
 
     return {
       embeddings,
       totalTokensUsed,
+      tokenUsage,
     };
   }
 }

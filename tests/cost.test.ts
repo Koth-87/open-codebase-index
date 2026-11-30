@@ -246,10 +246,8 @@ describe("cost utilities", () => {
 
       expect(formatted).toContain("No embedding requests were made");
       expect(formatted).toContain("index was not changed");
-      // The percent-denominator basis note ci relies on: local estimate basis,
-      // scoped to estimate-based providers (ollama).
       expect(formatted).toContain("estimateTokens(text)");
-      expect(formatted).toContain("ollama");
+      expect(formatted).toContain("provider-reported counts or local estimates");
     });
 
     it("should distinguish force-index exactness from incremental upper bound", () => {

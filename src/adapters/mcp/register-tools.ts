@@ -234,12 +234,12 @@ export function registerMcpTools(server: McpServer, runtime: McpServerRuntime): 
       force: allowNullAsUndefined(z.boolean().optional().default(false)).describe("Force reindex even if already indexed"),
       estimateOnly: allowNullAsUndefined(z.boolean().optional().default(false)).describe("Only show cost estimate without indexing"),
       dryRun: allowNullAsUndefined(z.boolean().optional().default(false)).describe("Parse and count prepared embedding inputs before cache reuse. Tokens are estimated, not billed usage. No embeddings are requested and the index is not changed."),
-      verbose: allowNullAsUndefined(z.boolean().optional().default(false)).describe("Show detailed info about skipped files and parsing failures"),
+      verbose: allowNullAsUndefined(z.boolean().optional().default(false)).describe("Include aggregate corpus diagnostics for indexing and dry runs. Indexing text also shows legacy skipped-file path samples."),
     },
     async (args, control) => {
       const result = await executeIndexCodebase(runtime.projectRoot, runtime.host, args, undefined, control);
       if (result.error !== undefined) throw result.error;
-      return { content: [{ type: "text", text: result.text }], ...(result.isError ? { isError: true } : {}) };
+      return { content: [{ type: "text", text: result.text }], ...(result.details ? { structuredContent: result.details } : {}), ...(result.isError ? { isError: true } : {}) };
     },
   );
 

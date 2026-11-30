@@ -16,7 +16,8 @@ import {
   EmbeddingProviderInterface,
   CustomProviderNonRetryableError,
 } from "../embeddings/provider.js";
-import { collectFiles, isExcludedByPatterns, type CollectFilesResult, type SkippedFile } from "../utils/files.js";
+import { collectFiles, isExcludedByPatterns, type CollectFilesResult, type DiscoverySourceRoot, type SkippedFile } from "../utils/files.js";
+import { createCorpusDiagnostics, documentSummaries, type CorpusDiagnostics } from "./diagnostics.js";
 import { createCostEstimate, CostEstimate, DryRunEstimate } from "../utils/cost.js";
 import { Logger, initializeLogger } from "../utils/logger.js";
 import {
@@ -399,6 +400,7 @@ function isSqliteCorruptionError(error: unknown): boolean {
 }
 
 export interface IndexStats {
+  diagnostics?: CorpusDiagnostics;
   mode?: "hybrid" | "structural";
   totalFiles: number;
   totalChunks: number;
@@ -518,6 +520,7 @@ interface SearchOptions {
 }
 
 export interface IndexOperationOptions {
+  diagnostics?: boolean;
   signal?: AbortSignal;
   setPhase?: (phase: string) => void | Promise<void>;
   heartbeat?: () => void | Promise<void>;
@@ -619,6 +622,7 @@ export interface IndexProgress {
 export type ProgressCallback = (progress: IndexProgress) => void;
 
 interface ChangedFileDescriptor {
+  sourceRoot?: DiscoverySourceRoot;
   storedPath: string;
   materializedPath: string;
   hash: string;
@@ -1241,11 +1245,17 @@ export function selectIndexableChunks<T extends { chunkType: string; documentLoc
   chunks: T[],
   limit: number,
   semanticOnly: boolean,
+  counts?: CorpusDiagnostics["preparation"],
 ): T[] {
   const indexableChunks = semanticOnly
     ? chunks.filter((chunk) => chunk.chunkType !== "other" || chunk.documentLocation?.kind === "pdf")
     : chunks;
-  return selectChunksWithFileCoverage(indexableChunks, limit);
+  const selected = selectChunksWithFileCoverage(indexableChunks, limit);
+  if (counts) {
+    counts.semanticFilteredChunks += chunks.length - indexableChunks.length;
+    counts.sampledOutChunks += indexableChunks.length - selected.length;
+  }
+  return selected;
 }
 
 function matchesHardSearchFilters(
@@ -2914,6 +2924,7 @@ export class Indexer {
       attemptCounts: Map<string, number>;
       forceReembed: boolean;
       reuseCachedEmbeddings: boolean;
+      diagnostics?: CorpusDiagnostics["run"];
       incrementRepeatedFailures: boolean;
       // When true (recovery path), embed previously-failed chunks one per request
       // so a permanently-failing chunk is isolated instead of failing its batch.
@@ -2970,6 +2981,7 @@ export class Indexer {
       fromCache: cachedChunkCount,
     });
     if (cachedChunkCount > 0) {
+      if (options.diagnostics) options.diagnostics.durableCacheChunks += cachedChunkCount;
       this.logger.recordChunksFromCache(cachedChunkCount);
       options.onProgress?.(result);
     }
@@ -3017,9 +3029,13 @@ export class Indexer {
         try {
           const embeddingResult = await raceWithOperationSignal(
             pRetry(
-              async () => {
+              async (attemptNumber) => {
                 const texts = requestBatch.map((request) => request.text);
                 throwIfOperationAborted(options.signal);
+                if (options.diagnostics) {
+                  options.diagnostics.requestAttempts++;
+                  if (attemptNumber > 1) options.diagnostics.requestRetries++;
+                }
                 return options.provider.embedBatch(texts, {
                   signal: options.signal,
                   setPhase: options.setPhase,
@@ -3062,6 +3078,15 @@ export class Indexer {
             options.rateLimitState.backoffMs = Math.max(0, options.rateLimitState.backoffMs - 2000);
           }
 
+          if (options.diagnostics) {
+            const usage = embeddingResult.tokenUsage;
+            if (usage) {
+              options.diagnostics.providerReportedTokens += usage.reported;
+              options.diagnostics.locallyEstimatedTokens += usage.estimated;
+            } else {
+              options.diagnostics.unknownOriginTokens += embeddingResult.totalTokensUsed;
+            }
+          }
           const touchedChunkIds = new Set<string>();
           requestBatch.forEach((request, index) => {
             if (result.failedChunkIds.has(request.chunk.id) || completedChunkIds.has(request.chunk.id)) {
@@ -3182,6 +3207,7 @@ export class Indexer {
     }
 
     const orderedSucceededChunks = chunksNeedingEmbedding.filter((chunk) => completedVectorsByChunkId.has(chunk.id));
+    if (options.diagnostics) options.diagnostics.providerCompletedChunks += orderedSucceededChunks.length;
     if (orderedSucceededChunks.length > 0) {
       try {
         options.store.addBatch(orderedSucceededChunks.map((chunk) => ({
@@ -4716,6 +4742,7 @@ export class Indexer {
   private async discoverSourceFiles(
     signal: IndexOperationOptions["signal"],
     heartbeat: IndexOperationOptions["heartbeat"],
+    diagnostics?: boolean,
   ): Promise<CollectFilesResult> {
     const result = await collectFiles(
       this.materializedProjectRoot,
@@ -4731,6 +4758,8 @@ export class Indexer {
           this.indexPathOverride ?? resolveProjectIndexPath(this.projectRoot, this.config.scope, this.host, this.config.indexPath),
           this.indexPath,
         ],
+        collectDiscovery: diagnostics,
+        discoveryFileKey: diagnostics ? (file) => this.toStoredFilePath(file) : undefined,
         signal,
         heartbeat,
       },
@@ -4762,6 +4791,7 @@ export class Indexer {
     batch: readonly T[], signal?: AbortSignal,
     onReadError?: (descriptor: T, error: unknown) => void,
     onPrepareError?: (descriptor: T, error: unknown) => void,
+    counts?: CorpusDiagnostics["preparation"],
   ) {
     const { linesPerChunk, maxChunksPerFile } = this.config.indexing;
     const loaded = await Promise.all(batch.map(async (descriptor) => {
@@ -4770,6 +4800,7 @@ export class Indexer {
       } catch (error) {
         if (isOperationInterruption(error)) throw error;
         onReadError?.(descriptor, error);
+        if (counts) counts.readFailures++;
         return null;
       }
     }));
@@ -4785,11 +4816,15 @@ export class Indexer {
         const prepared = path.extname(descriptor.storedPath).toLowerCase() === ".pdf"
           ? await prepareDocument(descriptor.storedPath, bytes, linesPerChunk, signal, maxChunksPerFile)
           : byPath.get(descriptor.storedPath);
-        if (!prepared) return null;
+        if (!prepared) {
+          if (counts) counts.parseFailures++;
+          return null;
+        }
         return { prepared, descriptor, sourceContent: prepared.kind === "source" ? bytes.toString("utf-8") : "" };
       } catch (error) {
         if (isOperationInterruption(error)) throw error;
         onPrepareError?.(descriptor, error);
+        if (counts) counts.parseFailures++;
         return null;
       }
     }));
@@ -4797,20 +4832,40 @@ export class Indexer {
     return entries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
   }
 
-  private *prepareIndexChunks(parsed: PreparedDocument, sourceContent: string, maxChunkTokens: number, contract: string) {
+  private *prepareIndexChunks(parsed: PreparedDocument, sourceContent: string, maxChunkTokens: number, contract: string,
+    diagnostics?: CorpusDiagnostics, sourceRoot: DiscoverySourceRoot = "primary") {
     const { fallbackToTextOnMaxChunks, maxChunksPerFile, linesPerChunk, semanticOnly } = this.config.indexing;
     let chunks = parsed.chunks;
+    const counts = diagnostics?.preparation;
+    if (counts) {
+      counts.parserOutputChunks += chunks.length;
+      if (parsed.parseFailed) counts.parseFailures++;
+      if (!chunks.length) counts.zeroParserOutputFiles++;
+      if (isMarkupFilePath(parsed.path)) counts.markupFilesWithNativeCap++;
+    }
     if (parsed.kind === "source" && fallbackToTextOnMaxChunks && !isMarkupFilePath(parsed.path) && chunks.length > maxChunksPerFile) {
       chunks = parseFileAsText(parsed.path, sourceContent, linesPerChunk);
+      if (counts) {
+        counts.textFallbackFiles++;
+        counts.fallbackInputChunks += parsed.chunks.length;
+        counts.fallbackOutputChunks += chunks.length;
+      }
     }
     // Resolve source-ID ties before building prompts: parser labels can differ at identical coordinates.
-    const winners = deduplicateLastById(selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly).map((chunk) => ({
+    const selected = selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly, counts);
+    const winners = deduplicateLastById(selected.map((chunk) => ({
       id: this.getPreparedChunkId(chunk.documentLocation
         ? generatePreparedChunkId(parsed.path, chunk, hashContent)
         : generateChunkId(parsed.path, chunk)),
       chunk,
     })));
     const isStructural = this.config.indexing.mode === "structural";
+    const summaries = diagnostics && documentSummaries(diagnostics, parsed.path, chunks[0]?.language, sourceRoot);
+    if (counts && summaries) {
+      counts.duplicateChunks += selected.length - winners.length;
+      if (!winners.length) counts.zeroPreparedFiles++;
+      for (const summary of summaries) summary.preparedFiles++;
+    }
     for (const { id: sourceId, chunk } of winners) {
       const sourceHash = generateChunkHash(chunk);
       const texts = isStructural ? [] : createEmbeddingTexts(chunk, parsed.path, maxChunkTokens, this.purposeHints).map((text) => ({
@@ -4818,6 +4873,14 @@ export class Indexer {
       }));
       const contentHash = isStructural ? sourceHash : embeddingKey(sourceHash, contract, texts);
       const id = isStructural ? sourceId : `${sourceId}_${contentHash.slice(-16)}`;
+      if (summaries) {
+        const tokens = texts.reduce((sum, part) => sum + part.tokenCount, 0);
+        for (const summary of summaries) {
+          summary.preparedUnits++;
+          summary.embeddingParts += texts.length;
+          summary.estimatedInputTokens += tokens;
+        }
+      }
       yield { id, chunk, sourceHash, texts, contentHash };
     }
   }
@@ -4830,7 +4893,8 @@ export class Indexer {
     );
     const maxChunkTokens = getSafeEmbeddingChunkTokenLimit(providerInfo);
     const contract = embeddingContract(providerInfo, this.config.embeddingFallback);
-    const { files } = await this.discoverSourceFiles(options.signal, options.heartbeat);
+    const { files, discovery } = await this.discoverSourceFiles(options.signal, options.heartbeat, options.diagnostics);
+    const diagnostics = discovery && createCorpusDiagnostics("clean-corpus", discovery);
 
     let filesCount = 0;
     let chunksCount = 0;
@@ -4838,18 +4902,18 @@ export class Indexer {
     for (const batch of iterateOrderedFileBatches(files, (f) => f.size, this.fileBatchLimits)) {
       throwIfOperationAborted(options.signal);
       const entries = await this.prepareIndexBatch(batch.map((file) => ({
-        storedPath: this.toStoredFilePath(file.path), materializedPath: file.path,
-      })), options.signal);
+        storedPath: this.toStoredFilePath(file.path), materializedPath: file.path, sourceRoot: file.sourceRoot,
+      })), options.signal, undefined, undefined, diagnostics?.preparation);
       filesCount += entries.length;
-      for (const { prepared, sourceContent } of entries) {
-        for (const { texts } of this.prepareIndexChunks(prepared, sourceContent, maxChunkTokens, contract)) {
+      for (const { prepared, sourceContent, descriptor } of entries) {
+        for (const { texts } of this.prepareIndexChunks(prepared, sourceContent, maxChunkTokens, contract, diagnostics, descriptor.sourceRoot)) {
           chunksCount += 1;
           for (const part of texts) tokensToEmbed += part.tokenCount;
         }
       }
     }
 
-    return { filesCount, chunksCount, tokensToEmbed };
+    return { filesCount, chunksCount, tokensToEmbed, ...(diagnostics && { diagnostics }) };
   }
 
   async index(onProgress?: ProgressCallback, options: IndexOperationOptions = {}): Promise<IndexStats> {
@@ -4864,6 +4928,7 @@ export class Indexer {
         options.setPhase,
         options.heartbeat,
         options.onProviderError,
+        options.diagnostics,
       );
     }, options.signal);
   }
@@ -4915,6 +4980,7 @@ export class Indexer {
         options.setPhase,
         options.heartbeat,
         options.onProviderError,
+        options.diagnostics,
       );
       return { prepared: true, stats };
     }, options.signal);
@@ -4928,6 +4994,7 @@ export class Indexer {
     setPhase?: (phase: string) => void | Promise<void>,
     heartbeat?: () => void | Promise<void>,
     onProviderError?: (error: ProviderRequestError) => void,
+    collectDiagnostics?: boolean,
   ): Promise<IndexStats> {
     throwIfOperationAborted(signal);
     const { store, provider, invertedIndex, database, configuredProviderInfo } = stateReady
@@ -5052,7 +5119,10 @@ export class Indexer {
       this.logger.info("Reindexing cached XML and SVG files for semantic markup support");
     }
 
-    const { files, skipped } = await this.discoverSourceFiles(signal, heartbeat);
+    const { files, skipped, discovery } = await this.discoverSourceFiles(signal, heartbeat, collectDiagnostics);
+    const diagnostics = discovery && createCorpusDiagnostics("actual-run", discovery);
+    if (diagnostics) stats.diagnostics = diagnostics;
+    const run = diagnostics?.run;
     throwIfOperationAborted(signal);
 
     stats.totalFiles = files.length;
@@ -5151,6 +5221,7 @@ export class Indexer {
         // throw here previously tore down the entire run. Skip the file and
         // continue so the remaining files index.
         stats.skippedFiles.push({ path: this.toCanonicalFilePath(file.path), reason: "unreadable" });
+        if (diagnostics) diagnostics.preparation.readFailures++;
         this.logger.warn("Skipped unreadable file during indexing", {
           path: file.path,
           error: getErrorMessage(error),
@@ -5164,6 +5235,7 @@ export class Indexer {
         materializedPath: file.path,
         hash: currentHash,
         sourceBytes: file.size,
+        sourceRoot: file.sourceRoot,
       };
       allFileDescriptors.set(storedPath, descriptor);
 
@@ -5293,6 +5365,10 @@ export class Indexer {
       }
     }
 
+    if (run) {
+      run.unchangedFiles = unchangedFilePaths.size;
+      run.unchangedFileChunks = currentChunkIds.size;
+    }
     const shouldRetryFailedPath = (filePath: string | null): boolean =>
       filePath !== null
       && !this.isStoredPathExcluded(filePath)
@@ -5439,7 +5515,7 @@ export class Indexer {
               ? `[${error.details.code}] ${error.message}`
               : getErrorMessage(error);
             stats.parseFailures.push(`${descriptor.storedPath}: ${diagnostic}`);
-          });
+          }, diagnostics?.preparation);
         const parseMs = performance.now() - parseStartTime;
         this.logger.recordFilesParsed(parsedFiles.length);
         this.logger.recordParseDuration(parseMs);
@@ -5468,7 +5544,7 @@ export class Indexer {
               : parsed.path);
           }
 
-          for (const { id, chunk, sourceHash, texts, contentHash } of this.prepareIndexChunks(parsed, sourceContent, maxChunkTokens, contract)) {
+          for (const { id, chunk, sourceHash, texts, contentHash } of this.prepareIndexChunks(parsed, sourceContent, maxChunkTokens, contract, diagnostics, descriptor.sourceRoot)) {
             const existingContentHash = existingChunks.get(id);
             const existingChunk = gitBlameEnabled ? database.getChunk(id) : null;
             const blame = gitBlameEnabled && !chunk.documentLocation && existingContentHash !== contentHash
@@ -5508,6 +5584,7 @@ export class Indexer {
             });
 
             if (existingContentHash === contentHash && !rebuildStructuralKeyword) {
+              if (run) run.unchangedPreparedChunks++;
               if (keywordTokenizerUpgradeChunks?.has(id)) {
                 invertedIndex.removeChunk(id);
                 invertedIndex.addChunk(id, chunk.content);
@@ -5677,6 +5754,7 @@ export class Indexer {
             attemptCounts: new Map<string, number>(),
             forceReembed: forceScopedReembed,
             reuseCachedEmbeddings: true,
+            diagnostics: run,
             incrementRepeatedFailures: true,
             signal,
             setPhase,
@@ -5739,6 +5817,7 @@ export class Indexer {
       )) {
         throwIfOperationAborted(signal);
         const pendingChunks = retryBatch.map(({ chunk }) => chunk);
+        if (run) run.recoveryChunks += pendingChunks.length;
         const attemptCounts = new Map(retryBatch.map(({ chunk, attemptCount }) => [chunk.id, attemptCount]));
         for (const chunk of pendingChunks) {
           currentChunkIds.add(chunk.id);
@@ -5773,6 +5852,7 @@ export class Indexer {
           attemptCounts,
           forceReembed: forceScopedReembed,
           reuseCachedEmbeddings: true,
+          diagnostics: run,
           incrementRepeatedFailures: true,
           forceSingleItemBatches: true,
           signal,
@@ -5874,6 +5954,7 @@ export class Indexer {
       }
       const removedCount = removedChunkIds.length;
       stats.existingChunks = currentChunkIds.size - stats.totalChunks;
+      if (run) run.failedChunks = stats.failedChunks;
       stats.removedChunks = removedCount;
 
       this.logger.recordChunksProcessed(currentChunkIds.size);
@@ -6911,6 +6992,7 @@ export class Indexer {
         options.setPhase,
         options.heartbeat,
         options.onProviderError,
+        options.diagnostics,
       );
     }, options.signal);
   }

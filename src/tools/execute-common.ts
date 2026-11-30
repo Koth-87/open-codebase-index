@@ -78,11 +78,15 @@ export async function executeIndexCodebase(
 ): Promise<ExecutionResult> {
   const result = await runIndexCodebase(projectRoot, host, args, onProgress, control);
   if (result.kind === "estimate") return { text: formatCostEstimate(result.estimate) };
-  if (result.kind === "dryrun") return { text: formatDryRunEstimate(result.dryrun) };
+  if (result.kind === "dryrun") return {
+    text: formatDryRunEstimate(result.dryrun),
+    ...(result.dryrun.diagnostics ? { details: { diagnostics: result.dryrun.diagnostics } } : {}),
+  };
   if (result.kind === "busy") return { text: result.text, isError: true };
   if (result.kind === "message") return { text: result.text };
   return {
     text: formatIndexStats(result.stats, args.verbose ?? false),
+    ...(args.verbose && result.stats.diagnostics ? { details: { diagnostics: result.stats.diagnostics } } : {}),
     ...(result.providerError ? { error: result.providerError } : {}),
   };
 }

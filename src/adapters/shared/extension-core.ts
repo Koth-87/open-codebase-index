@@ -347,7 +347,7 @@ export function registerCodebaseIndexTools(pi: CodebaseIndexExtensionAPI, schema
       force: schema.Optional(schema.Boolean({ default: false })),
       estimateOnly: schema.Optional(schema.Boolean({ default: false })),
       dryRun: schema.Optional(schema.Boolean({ default: false })),
-      verbose: schema.Optional(schema.Boolean({ default: false })),
+      verbose: schema.Optional(schema.Boolean({ default: false, description: "Include aggregate corpus diagnostics for indexing and dry runs. Indexing text also shows legacy skipped-file path samples." })),
     }),
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       try {

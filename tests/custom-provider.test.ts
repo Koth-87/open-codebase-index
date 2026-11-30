@@ -142,6 +142,7 @@ describe("CustomEmbeddingProvider", () => {
     await expect(provider.embedBatch(["first", "second"])).resolves.toEqual({
       embeddings: [[1, 0], [0, 1]],
       totalTokensUsed: 4,
+      tokenUsage: { reported: 0, estimated: 4 },
     });
   });
 
@@ -203,6 +204,7 @@ describe("CustomEmbeddingProvider", () => {
     await expect(provider.embedBatch(["first", "second", "third", "fourth"])).resolves.toEqual({
       embeddings: [[1, 0], [0, 1], [2, 0], [0, 2]],
       totalTokensUsed: 16,
+      tokenUsage: { reported: 16, estimated: 0 },
     });
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
@@ -227,7 +229,6 @@ describe("CustomEmbeddingProvider", () => {
         data: [
           { embedding: new Array(768).fill(0.5) },
         ],
-        usage: { total_tokens: 11 },
       }), { status: 200 }));
 
     const info = createCustomProviderInfo({
@@ -245,7 +246,8 @@ describe("CustomEmbeddingProvider", () => {
     expect(JSON.parse((fetchSpy.mock.calls[1] as [string, RequestInit])[1].body as string).input).toEqual(["text3", "text4"]);
     expect(JSON.parse((fetchSpy.mock.calls[2] as [string, RequestInit])[1].body as string).input).toEqual(["text5"]);
     expect(result.embeddings).toHaveLength(5);
-    expect(result.totalTokensUsed).toBe(53);
+    expect(result.totalTokensUsed).toBe(44);
+    expect(result.tokenUsage).toEqual({ reported: 42, estimated: 2 });
   });
 
   it("should estimate tokens when usage is not provided", async () => {
@@ -258,6 +260,14 @@ describe("CustomEmbeddingProvider", () => {
 
     expect(result.embeddings).toHaveLength(1);
     expect(result.totalTokensUsed).toBeGreaterThan(0);
+  });
+
+  it("rejects nonnumeric wire usage without including its value", async () => {
+    fetchSpy.mockResolvedValueOnce(Response.json({ data: [{ embedding: new Array(768).fill(0) }],
+      usage: { total_tokens: "private-value" } }));
+    const error = await getRejectedError(createProvider().embedBatch(["hello"]));
+    expect(error).toMatchObject({ kind: "malformed_response" });
+    expect(error.message).not.toContain("private-value");
   });
 
   it("should throw on non-OK response", async () => {

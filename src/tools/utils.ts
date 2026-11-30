@@ -1,6 +1,7 @@
 import type { IndexStats, IndexProgress, SearchResult, HealthCheckResult, StatusResult } from "../indexer/index.js";
 import type { CallGraphDataResult, CallGraphPathResult, CallGraphSymbolResolution, IndexStatusResult } from "./operations.js";
 import type { LogEntry } from "../utils/logger.js";
+import { formatCorpusDiagnostics } from "../utils/cost.js";
 import { clampContextPackTokenBudget, countContextTokens, fitTextToContextBudget, formatExactSearchHandoff } from "./context-pack.js";
 
 export {
@@ -94,7 +95,7 @@ export function formatIndexStats(stats: IndexStats, verbose: boolean = false): s
         lines.push(`  Gitignored (${gitignored.length}): ${gitignored.slice(0, 5).map(f => f.path).join(", ")}${gitignored.length > 5 ? "..." : ""}`);
       }
     }
-
+    if (stats.diagnostics) lines.push("", formatCorpusDiagnostics(stats.diagnostics));
   }
 
   return lines.join("\n");

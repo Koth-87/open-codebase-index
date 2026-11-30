@@ -245,6 +245,8 @@ describe("GoogleEmbeddingProvider", () => {
 
     await provider.embedQuery("find the indexer", { setPhase });
     await provider.embedDocument("export class Indexer {}");
+    const batch = await provider.embedBatch(["export class Indexer {}"]);
+    expect(batch.tokenUsage).toEqual({ reported: 0, estimated: Math.ceil("title: none | text: export class Indexer {}".length / 4) });
 
     expect(JSON.parse(String(fetchSpy.mock.calls[0][1]?.body)).requests[0]).toMatchObject({
       content: { parts: [{ text: "task: code retrieval | query: find the indexer" }] },
@@ -326,6 +328,7 @@ describe("OpenAIEmbeddingProvider", () => {
     await expect(provider.embedBatch(["first", "second"])).resolves.toEqual({
       embeddings: [[1, 0], [0, 1]],
       totalTokensUsed: 7,
+      tokenUsage: { reported: 7, estimated: 0 },
     });
   });
 

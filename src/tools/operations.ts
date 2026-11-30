@@ -685,6 +685,7 @@ export async function runIndexCodebase(
     if (args.dryRun) {
       const dryrun = await raceWithOperationSignal(
         indexer.dryRunCost({
+          ...(args.verbose ? { diagnostics: true } : {}),
           signal: control?.signal,
           setPhase: control?.setPhase,
           heartbeat: control?.heartbeat,
@@ -707,7 +708,7 @@ export async function runIndexCodebase(
           percentage,
         });
       }
-    }, control?.signal, control?.heartbeat, onProviderError, control?.setPhase);
+    }, control?.signal, control?.heartbeat, onProviderError, control?.setPhase, args.verbose);
     if (!coordinated) {
       const directProgress = (progress: Parameters<NonNullable<Parameters<Indexer["index"]>[0]>>[0]): void => {
         const percentage = calculatePercentage(progress);
@@ -723,27 +724,30 @@ export async function runIndexCodebase(
           });
         }
       };
+      const options = {
+        signal: control?.signal,
+        setPhase: control?.setPhase,
+        heartbeat: control?.heartbeat,
+        onProviderError,
+        ...(args.verbose ? { diagnostics: true } : {}),
+      };
       const stats = args.force
-        ? await indexer.forceIndex(directProgress, {
-          signal: control?.signal,
-          setPhase: control?.setPhase,
-          heartbeat: control?.heartbeat,
-          onProviderError,
-        })
-        : await indexer.index(directProgress, {
-          signal: control?.signal,
-          setPhase: control?.setPhase,
-          heartbeat: control?.heartbeat,
-          onProviderError,
-        });
+        ? await indexer.forceIndex(directProgress, options)
+        : await indexer.index(directProgress, options);
       return { kind: "stats", stats, ...(providerError ? { providerError } : {}) };
     }
     const result = await raceWithOperationSignal(coordinated, control?.signal);
     if (result.outcome === "ready" && result.stats) {
       const coordinatedProviderError = providerError ?? result.providerError;
+      // A non-verbose caller can share a writer with a verbose consumer.
+      let stats = result.stats;
+      if (!args.verbose && stats.diagnostics) {
+        stats = { ...stats };
+        delete stats.diagnostics;
+      }
       return {
         kind: "stats",
-        stats: result.stats,
+        stats,
         ...(coordinatedProviderError ? { providerError: coordinatedProviderError } : {}),
       };
     }

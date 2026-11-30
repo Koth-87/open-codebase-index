@@ -114,7 +114,7 @@ describe("embedding fallback requests", () => {
       .mockResolvedValueOnce(truncatedBody())
       .mockResolvedValueOnce(response());
     const instance = createEmbeddingProvider(ollamaPrimary, replica, vi.fn());
-    expect((await instance.embedBatch(["a", "b"])).embeddings).toEqual(vectors);
+    expect(await instance.embedBatch(["a", "b"])).toMatchObject({ embeddings: vectors, tokenUsage: { reported: 7, estimated: 0 } });
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       "http://primary.test/api/embed", "http://primary.test/api/embeddings", "http://replica.test/v1/embeddings",
     ]);

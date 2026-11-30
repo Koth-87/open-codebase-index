@@ -432,6 +432,17 @@ The MCP server writes redacted per-process runtime state below `<indexRoot>/mcp-
 
 ## Include and exclude patterns
 
+For a coverage report before refreshing an index, run `ocbi index --dry-run --verbose`. To see what the writer actually did, use `ocbi index --verbose`. The MCP `index_codebase` tool accepts `verbose: true` and returns the aggregate under `structuredContent.diagnostics` when available. Ordinary runs do not collect this report.
+
+| Scope | What the counters mean |
+|---|---|
+| `clean-corpus` (dry run) | Counts entries the walker enumerated, why it rejected files or pruned directories, unique admitted files, successfully prepared documents (including empty ones), winning retrieval units, embedding parts and estimated input tokens. It does not open the vector cache to predict reuse. |
+| `actual-run` (writer) | Discovery covers the scan; preparation describes only work performed in this run. Unchanged-file shortcuts, previously prepared chunks, durable vector hits, provider completions, attempts, retries and failures are counted separately. Use the writer's indexing summary for files processed; admission or successful parsing alone does not mean a vector was written. A healthy-current shortcut returns without running the writer or producing a report. |
+
+Preparation distinguishes read and parse failures, text fallback, semantic filtering, sampling and duplicate removal. File-type and language breakdowns use known labels or `other`; root labels are `primary` and numbered knowledge bases. Overlapping files are attributed to the first admitting root. Counts below a pruned directory are **unknown**, not zero. Markup parser output is counted after native limits, so a capped file count is not a count of all omitted XML elements.
+
+Successful embedding batches separate provider-reported tokens, local estimates, and totals of unknown origin. These are not billing totals and do not infer usage for failed requests. The structured aggregate excludes raw paths, patterns, source text and provider details. The pre-existing verbose text can still include example skipped filenames: share the aggregate, not the full verbose transcript, if filenames are sensitive.
+
 Configured globs match the entire path relative to the current scan root (project or knowledge base), **case-sensitively**, even on Windows. Write `/` between components on every platform. Native candidate paths are normalized before matching; `\` in a pattern quotes the next character instead of separating directories. An optional initial `./` is accepted. Write `file?.cs` for a file at the root and `**/file?.cs` to match at any depth. Do not start a pattern with a drive letter or `/`. Wildcards can match a leading dot; ignore rules and protected paths still apply.
 
 | Pattern | Meaning |

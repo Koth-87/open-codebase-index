@@ -202,7 +202,7 @@ export const index_codebase: ToolDefinition = tool({
     force: z.boolean().optional().default(false).describe("Force reindex even if already indexed"),
     estimateOnly: z.boolean().optional().default(false).describe("Only show cost estimate without indexing"),
     dryRun: z.boolean().optional().default(false).describe("Parse and count prepared embedding inputs before cache reuse. Tokens are estimated, not billed usage. No embeddings are requested and the index is not changed."),
-    verbose: z.boolean().optional().default(false).describe("Show detailed info about skipped files and parsing failures"),
+    verbose: z.boolean().optional().default(false).describe("Include aggregate corpus diagnostics for indexing and dry runs. Indexing text also shows legacy skipped-file path samples."),
   },
   async execute(args, context) {
     return (await executeIndexCodebase(context?.worktree, DEFAULT_HOST, args, (title, metadata) => {

@@ -329,9 +329,11 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           });
         }
 
+        const totalTokensUsed = texts.reduce((sum, text) => sum + this.estimateTokens(text), 0);
         return {
           embeddings: data.embeddings,
-          totalTokensUsed: texts.reduce((sum, text) => sum + this.estimateTokens(text), 0),
+          totalTokensUsed,
+          tokenUsage: { reported: 0, estimated: totalTokensUsed },
         };
       })(), requestSignal.signal);
     } catch (error: unknown) {
@@ -372,9 +374,11 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       results.push(await this.embedSingleWithFallback(text, options));
     }
 
+    const totalTokensUsed = results.reduce((sum, r) => sum + r.tokensUsed, 0);
     return {
       embeddings: results.map((r) => r.embedding),
-      totalTokensUsed: results.reduce((sum, r) => sum + r.tokensUsed, 0),
+      totalTokensUsed,
+      tokenUsage: { reported: 0, estimated: totalTokensUsed },
     };
   }
 
@@ -383,7 +387,7 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
     await options?.setPhase?.("embedding");
     throwIfOperationAborted(options?.signal);
     if (texts.length === 0) {
-      return { embeddings: [], totalTokensUsed: 0 };
+      return { embeddings: [], totalTokensUsed: 0, tokenUsage: { reported: 0, estimated: 0 } };
     }
 
     // A single-text batch gets no batching benefit; send it to the legacy per-text

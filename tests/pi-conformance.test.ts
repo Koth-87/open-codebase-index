@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { countContextTokens } from "../src/tools/utils.js";
+import { index_codebase as openCodeIndex } from "../src/adapters/opencode/tools.js";
+import { createCorpusDiagnostics } from "../src/indexer/diagnostics.js";
 import codebaseIndexOmpExtension from "../src/omp-extension.js";
 import codebaseIndexPiExtension from "../src/pi-extension.js";
 
@@ -981,6 +983,20 @@ describe("Pi adapter conformance", () => {
     expect(result?.content[0]?.text).toContain("INDEX_BUSY");
     expect(result?.content[0]?.text).toContain("PID 4444");
     expect(result?.details).toEqual({ code: "INDEX_BUSY" });
+  });
+
+  it("presents the same verbose dry-run breakdown through Pi and OpenCode", async () => {
+    const diagnostics = createCorpusDiagnostics("clean-corpus", { roots: [] });
+    diagnostics.byFileType.ts = { preparedFiles: 2, preparedUnits: 3, estimatedInputTokens: 10, embeddingParts: 3 };
+    const dryrun = { filesCount: 2, chunksCount: 3, tokensToEmbed: 10, diagnostics };
+    operationMocks.runIndexCodebase.mockResolvedValue({ kind: "dryrun", dryrun });
+    const args = { force: false, estimateOnly: false, dryRun: true, verbose: true };
+    const { tools } = await registerPiTools();
+    const pi = await tools.get("index_codebase")!.execute("index", args, new AbortController().signal, () => {}, { cwd: "/repo" });
+    const openCode = await openCodeIndex.execute(args, { worktree: "/repo" });
+    expect(pi.content[0].text).toBe(openCode);
+    expect(openCode).toContain("File type ts: preparedFiles: 2");
+    expect(pi.details).toEqual(dryrun);
   });
 
   it("preserves indexing stall interruptions and normalizes a host abort reason", async () => {

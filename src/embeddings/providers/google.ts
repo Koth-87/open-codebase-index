@@ -171,9 +171,11 @@ export class GoogleEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       })
     );
 
+    const totalTokensUsed = batchResults.reduce((sum, r) => sum + r.tokensUsed, 0);
     return {
       embeddings: batchResults.flatMap((r) => r.embeddings),
-      totalTokensUsed: batchResults.reduce((sum, r) => sum + r.tokensUsed, 0),
+      totalTokensUsed,
+      tokenUsage: { reported: 0, estimated: totalTokensUsed },
     };
   }
 }

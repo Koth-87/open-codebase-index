@@ -40,9 +40,51 @@ export interface SkippedFile {
   reason: "too_large" | "excluded" | "gitignore" | "no_match" | "unreadable";
 }
 
+export type DiscoverySourceRoot = "primary" | `kb-${number}`;
+
+interface CollectedFile {
+  path: string;
+  size: number;
+  sourceRoot?: DiscoverySourceRoot;
+}
+
 export interface CollectFilesResult {
-  files: Array<{ path: string; size: number }>;
+  files: CollectedFile[];
   skipped: SkippedFile[];
+  discovery?: DiscoveryCounters;
+}
+
+type FilterReason = "ignore" | "protected" | "configExclusion" | "defaultExclusion";
+
+export interface DiscoveryRootCounters {
+  kind: "primary" | "kb";
+  /** Primary is zero; normalized KB roots are numbered in traversal order. */
+  ordinal: number;
+  enumeratedFiles: number;
+  enumeratedDirectories: number;
+  admittedFiles: number;
+  overlapFiles: number;
+  rejectedFiles: Record<FilterReason | "includeMismatch" | "size" | "dirCap" | "unreadable", number>;
+  /** Observed directories only; no estimate of their descendants. */
+  prunedDirectories: Record<FilterReason | "depth" | "unreadable", number>;
+  unreadableRoots: number;
+  nonDirectoryRoots: number;
+}
+
+export interface DiscoveryCounters {
+  roots: DiscoveryRootCounters[];
+}
+
+function startRoot(report: DiscoveryCounters, kind: DiscoveryRootCounters["kind"]): DiscoveryRootCounters {
+  const filters = { ignore: 0, protected: 0, configExclusion: 0, defaultExclusion: 0 };
+  const root = {
+    kind, ordinal: report.roots.length, enumeratedFiles: 0, enumeratedDirectories: 0,
+    admittedFiles: 0, overlapFiles: 0, unreadableRoots: 0, nonDirectoryRoots: 0,
+    rejectedFiles: { ...filters, includeMismatch: 0, size: 0, dirCap: 0, unreadable: 0 },
+    prunedDirectories: { ...filters, depth: 0, unreadable: 0 },
+  };
+  report.roots.push(root);
+  return root;
 }
 
 const DEFAULT_IGNORES = [
@@ -130,9 +172,14 @@ export function isExcludedByPatterns(
   excludePatterns: string[],
   options: PathFilterOptions = {},
 ): boolean {
-  if (!matchesAnyGlob(relativePath, excludePatterns, "file-or-ancestor")) return false;
-  return !(isDefaultExcludePatterns(excludePatterns)
-    && matchesAnyGlob(relativePath, options.includeExcluded ?? []));
+  return patternExclusionReason(relativePath, excludePatterns, options) !== null;
+}
+
+function patternExclusionReason(relativePath: string, patterns: string[], options: PathFilterOptions,
+  selected?: boolean): "configExclusion" | "defaultExclusion" | null {
+  if (!matchesAnyGlob(relativePath, patterns, "file-or-ancestor")) return null;
+  if (!isDefaultExcludePatterns(patterns)) return "configExclusion";
+  return (selected ?? matchesAutomaticSelection(relativePath, options)) ? null : "defaultExclusion";
 }
 
 function canonicalPath(value: string): string {
@@ -223,28 +270,35 @@ export function shouldTraverseDirectory(
   gitIgnoreFilter: Ignore = ignore(),
   options: PathFilterOptions = {},
 ): boolean {
-  if (isProtectedPath(directoryPath, projectRoot, options.protectedPaths ?? [])) return false;
+  return directoryFilterReason(directoryPath, projectRoot, excludePatterns, ignoreFilter, includeIgnored, gitIgnoreFilter, options) === null;
+}
+
+function directoryFilterReason(
+  directoryPath: string, projectRoot: string, excludePatterns: string[], ignoreFilter: Ignore,
+  includeIgnored: string[], gitIgnoreFilter: Ignore, options: PathFilterOptions,
+): FilterReason | null {
+  if (isProtectedPath(directoryPath, projectRoot, options.protectedPaths ?? [])) return "protected";
 
   const relativePath = toPosixRelativePath(path.relative(projectRoot, directoryPath));
-  if (!relativePath) return true;
+  if (!relativePath) return null;
   const purpose = options.purpose ?? "watch";
   const canContainSelected = canContainAutomaticSelection(relativePath, options);
   const defaultExcludes = isDefaultExcludePatterns(excludePatterns);
   if (matchesAnyGlob(relativePath, excludePatterns, "directory-or-ancestor")
     && !(defaultExcludes && canContainSelected)) {
-    return false;
+    return defaultExcludes ? "defaultExclusion" : "configExclusion";
   }
 
-  if (purpose === "watch" && isRestrictedDirectory(relativePath, "/")) return false;
+  if (purpose === "watch" && isRestrictedDirectory(relativePath, "/")) return "defaultExclusion";
   const automaticallyFiltered = purpose === "index"
     ? relativePath.split("/").some((segment) => isHiddenPathSegment(segment) || isBuildPathSegment(segment))
     : isAlwaysFilteredPath(relativePath);
-  if (automaticallyFiltered && !canContainSelected) return false;
+  if (automaticallyFiltered && !canContainSelected) return "defaultExclusion";
 
   const directoryKey = `${relativePath}/`;
   const gitIgnored = gitIgnoreFilter.ignores(directoryKey);
   const canContainGitSelection = canContainIncludeIgnored(relativePath, includeIgnored);
-  if (gitIgnored && !canContainGitSelection) return false;
+  if (gitIgnored && !canContainGitSelection) return "ignore";
   const traversableGitIgnoredDirectory = !isAlwaysFilteredPath(relativePath)
     && !isRestrictedDirectory(relativePath, "/")
     && gitIgnored
@@ -252,9 +306,9 @@ export function shouldTraverseDirectory(
   if (ignoreFilter.ignores(directoryKey)
     && !canContainSelected
     && !traversableGitIgnoredDirectory) {
-    return false;
+    return gitIgnored ? "ignore" : "defaultExclusion";
   }
-  return true;
+  return null;
 }
 
 export function shouldIncludeFile(
@@ -267,36 +321,45 @@ export function shouldIncludeFile(
   gitIgnoreFilter: Ignore = ignore(),
   options: PathFilterOptions = {},
 ): boolean {
-  if (isProtectedPath(filePath, projectRoot, options.protectedPaths ?? [])) return false;
+  return fileFilterReason(filePath, projectRoot, includePatterns, excludePatterns, ignoreFilter, includeIgnored, gitIgnoreFilter, options) === null;
+}
+
+function fileFilterReason(
+  filePath: string, projectRoot: string, includePatterns: string[], excludePatterns: string[], ignoreFilter: Ignore,
+  includeIgnored: string[], gitIgnoreFilter: Ignore, options: PathFilterOptions,
+): FilterReason | "includeMismatch" | null {
+  if (isProtectedPath(filePath, projectRoot, options.protectedPaths ?? [])) return "protected";
   const relativePath = toPosixRelativePath(path.relative(projectRoot, filePath));
   const selectedAutomaticPath = matchesAutomaticSelection(relativePath, options);
   const purpose = options.purpose ?? "watch";
 
-  if (isExcludedByPatterns(relativePath, excludePatterns, options)) {
-    return false;
-  }
+  const excluded = patternExclusionReason(relativePath, excludePatterns, options, selectedAutomaticPath);
+  if (excluded) return excluded;
 
   const automaticallyFiltered = purpose === "index"
     ? isIndexFilteredFile(relativePath)
     : isAlwaysFilteredPath(relativePath);
   if (automaticallyFiltered && !selectedAutomaticPath) {
-    return false;
+    return "defaultExclusion";
   }
 
   const gitIgnored = gitIgnoreFilter.ignores(relativePath);
   if (gitIgnored && !matchesIncludeIgnored(relativePath, includeIgnored)) {
-    return false;
+    return "ignore";
   }
   if (ignoreFilter.ignores(relativePath) && !selectedAutomaticPath) {
     if (!isIgnoredPathIncluded(relativePath, includeIgnored, ignoreFilter, gitIgnoreFilter)) {
-      return false;
+      return gitIgnored ? "ignore" : "defaultExclusion";
     }
   }
 
-  return matchesAnyGlob(relativePath, includePatterns);
+  return matchesAnyGlob(relativePath, includePatterns) ? null : "includeMismatch";
 }
 
 export interface WalkOptions extends PathFilterOptions {
+  collectDiscovery?: boolean;
+  /** Optional stored-path identity for multi-root diagnostics; never emitted. */
+  discoveryFileKey?: (filePath: string) => string;
   maxDepth: number;
   maxFilesPerDirectory: number;
   signal?: AbortSignal;
@@ -314,10 +377,20 @@ export async function* walkDirectory(
   maxFileSize: number,
   skipped: SkippedFile[],
   options: WalkOptions,
-  currentDepth: number = 0
-): AsyncGenerator<{ path: string; size: number }> {
+  currentDepth: number = 0,
+  counters?: DiscoveryRootCounters,
+): AsyncGenerator<CollectedFile> {
   throwIfOperationAborted(options.signal);
-  const entries = await fsPromises.readdir(dir, { withFileTypes: true });
+  let entries;
+  try {
+    entries = await fsPromises.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (counters) {
+      if (currentDepth === 0) counters.unreadableRoots++;
+      else counters.prunedDirectories.unreadable++;
+    }
+    throw error;
+  }
   throwIfOperationAborted(options.signal);
 
   const filesInDir: Array<{ path: string; size: number }> = [];
@@ -330,7 +403,8 @@ export async function* walkDirectory(
     const relativePath = toPosixRelativePath(path.relative(projectRoot, fullPath));
 
     if (entry.isDirectory()) {
-      const traversable = shouldTraverseDirectory(
+      if (counters) counters.enumeratedDirectories++;
+      const reason = directoryFilterReason(
         fullPath,
         projectRoot,
         excludePatterns,
@@ -339,7 +413,8 @@ export async function* walkDirectory(
         gitIgnoreFilter,
         options,
       );
-      if (!traversable) {
+      if (reason !== null) {
+        if (counters) counters.prunedDirectories[reason]++;
         const canContainSelected = canContainAutomaticSelection(relativePath, options);
         const hardFilteredDirectory = relativePath.split("/").some(
           (segment) => isHiddenPathSegment(segment) || isBuildPathSegment(segment),
@@ -366,7 +441,8 @@ export async function* walkDirectory(
       }
       subdirs.push({ fullPath, relativePath });
     } else if (entry.isFile()) {
-      const included = shouldIncludeFile(
+      if (counters) counters.enumeratedFiles++;
+      const reason = fileFilterReason(
         fullPath,
         projectRoot,
         includePatterns,
@@ -376,13 +452,17 @@ export async function* walkDirectory(
         gitIgnoreFilter,
         options,
       );
+      const included = reason === null;
+      // Legacy skipped entries have different precedence; report the first admission filter instead.
       const selectedAutomaticPath = matchesAutomaticSelection(relativePath, options);
       if (!included && isIndexFilteredFile(relativePath) && !selectedAutomaticPath) {
+        if (counters) counters.rejectedFiles[reason]++;
         continue;
       }
 
       const gitIgnored = gitIgnoreFilter.ignores(relativePath);
       if (!included && gitIgnored && !matchesIncludeIgnored(relativePath, includeIgnored)) {
+        if (counters) counters.rejectedFiles[reason]++;
         skipped.push({ path: relativePath, reason: "gitignore" });
         continue;
       }
@@ -390,12 +470,21 @@ export async function* walkDirectory(
         && ignoreFilter.ignores(relativePath)
         && !selectedAutomaticPath
         && !isIgnoredPathIncluded(relativePath, includeIgnored, ignoreFilter, gitIgnoreFilter)) {
+        if (counters) counters.rejectedFiles[reason]++;
         skipped.push({ path: relativePath, reason: "gitignore" });
         continue;
       }
 
-      const stat = await fsPromises.stat(fullPath);
+      let stat;
+      try {
+        stat = await fsPromises.stat(fullPath);
+      } catch (error) {
+        if (counters) counters.rejectedFiles.unreadable++;
+        throw error;
+      }
+      if (counters && reason !== null) counters.rejectedFiles[reason]++;
       if (stat.size > maxFileSize) {
+        if (counters && included) counters.rejectedFiles.size++;
         skipped.push({ path: relativePath, reason: "too_large" });
         continue;
       }
@@ -417,6 +506,7 @@ export async function* walkDirectory(
     yield f;
   }
   for (let i = options.maxFilesPerDirectory; i < filesInDir.length; i++) {
+    if (counters) counters.rejectedFiles.dirCap++;
     skipped.push({ path: toPosixRelativePath(path.relative(projectRoot, filesInDir[i].path)), reason: "excluded" });
   }
 
@@ -435,10 +525,11 @@ export async function* walkDirectory(
         maxFileSize,
         skipped,
         options,
-        currentDepth + 1
+        currentDepth + 1,
+        counters,
       );
     }
-  }
+  } else if (counters) counters.prunedDirectories.depth += subdirs.length;
 }
 
 export async function collectFiles(
@@ -458,8 +549,26 @@ export async function collectFiles(
   };
   const ignoreFilter = createIgnoreFilter(projectRoot);
   const gitIgnoreFilter = createGitIgnoreFilter(projectRoot);
-  const files: Array<{ path: string; size: number }> = [];
+  const files: CollectedFile[] = [];
   const skipped: SkippedFile[] = [];
+  const discovery: DiscoveryCounters | undefined = opts.collectDiscovery ? { roots: [] } : undefined;
+  const primary = discovery && startRoot(discovery, "primary");
+  // Reuse the paths already needed for collection. No overlap set for a single root or an unmeasured scan.
+  const seen = discovery && additionalRoots?.length ? new Map<string, DiscoverySourceRoot>() : undefined;
+  function recordAdmission(file: CollectedFile, root: DiscoveryRootCounters, source: DiscoverySourceRoot): void {
+    if (seen) {
+      const key = opts.discoveryFileKey?.(file.path) ?? file.path;
+      const first = seen.get(key);
+      if (first !== undefined) {
+        root.overlapFiles++;
+        file.sourceRoot = first;
+        return;
+      }
+      seen.set(key, source);
+    }
+    root.admittedFiles++;
+    file.sourceRoot = source;
+  }
 
   for await (const file of walkDirectory(
     projectRoot,
@@ -472,11 +581,13 @@ export async function collectFiles(
     maxFileSize,
     skipped,
     opts,
-    0
+    0,
+    primary,
   )) {
     throwIfOperationAborted(opts.signal);
     await opts.heartbeat?.();
     files.push(file);
+    if (primary) recordAdmission(file, primary, "primary");
   }
 
   if (additionalRoots && additionalRoots.length > 0) {
@@ -491,14 +602,19 @@ export async function collectFiles(
 
     for (const resolvedKbRoot of normalizedRoots) {
       throwIfOperationAborted(opts.signal);
+      const kb = discovery && startRoot(discovery, "kb");
+      const source: DiscoverySourceRoot | undefined = kb && `kb-${kb.ordinal}`;
+      let walking = false;
       try {
         const stat = await fsPromises.stat(resolvedKbRoot);
         if (!stat.isDirectory()) {
+          if (kb) kb.nonDirectoryRoots++;
           skipped.push({ path: resolvedKbRoot, reason: "excluded" });
           continue;
         }
         const kbIgnoreFilter = createIgnoreFilter(resolvedKbRoot);
         const kbGitIgnoreFilter = createGitIgnoreFilter(resolvedKbRoot);
+        walking = true;
         for await (const file of walkDirectory(
           resolvedKbRoot,
           resolvedKbRoot,
@@ -510,19 +626,22 @@ export async function collectFiles(
           maxFileSize,
           skipped,
           opts,
-          0
+          0,
+          kb,
         )) {
           throwIfOperationAborted(opts.signal);
           await opts.heartbeat?.();
           files.push(file);
+          if (kb && source) recordAdmission(file, kb, source);
         }
       } catch (error) {
         if (isOperationInterruption(error)) throw error;
         throwIfOperationAborted(opts.signal);
+        if (kb && !walking) kb.unreadableRoots++;
         skipped.push({ path: resolvedKbRoot, reason: "excluded" });
       }
     }
   }
 
-  return { files, skipped };
+  return discovery ? { files, skipped, discovery } : { files, skipped };
 }

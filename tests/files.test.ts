@@ -25,6 +25,97 @@ describe("files utilities", () => {
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
+  describe("discovery counters", () => {
+    it("counts only observed entries and the first rejection, without changing legacy skips", async () => {
+      const put = (file: string, content = "x") => fs.writeFileSync(path.join(tempDir, file), content);
+      for (const dir of [".git", "ignored-secret", "dist", "prune-secret", "deep"]) {
+        fs.mkdirSync(path.join(tempDir, dir));
+        for (const file of ["one.ts", "two.ts"]) put(path.join(dir, file));
+      }
+      put(".gitignore", "ignored-secret/\nignored.ts\n");
+      for (const name of ["ignored.ts", "prune-secret.ts", "protected.ts", "note.txt", "chosen.ts"]) put(name);
+      put("runner-up.ts", "xx");
+      put("large.ts", "12345");
+      const scan = (collectDiscovery: boolean) => collectFiles(tempDir, ["**/*.ts"], ["prune-secret*"], 4, [], {
+        maxDepth: 0, maxFilesPerDirectory: 1, protectedPaths: [path.join(tempDir, "protected.ts")], collectDiscovery,
+      });
+      const legacy = await scan(false);
+      const measured = await scan(true);
+      expect(legacy).not.toHaveProperty("discovery");
+      expect(legacy.files).toEqual([{ path: path.join(tempDir, "chosen.ts"), size: 1 }]);
+      expect(measured.files).toEqual([{ ...legacy.files[0], sourceRoot: "primary" }]);
+      expect(measured.skipped).toEqual(legacy.skipped);
+      expect(measured.discovery).toEqual({ roots: [{
+        kind: "primary", ordinal: 0, enumeratedFiles: 8, enumeratedDirectories: 5,
+        admittedFiles: 1, overlapFiles: 0, nonDirectoryRoots: 0, unreadableRoots: 0,
+        rejectedFiles: { includeMismatch: 1, ignore: 1, protected: 1, configExclusion: 1, defaultExclusion: 1, size: 1, dirCap: 1, unreadable: 0 },
+        prunedDirectories: { ignore: 1, protected: 1, configExclusion: 1, defaultExclusion: 1, depth: 1, unreadable: 0 },
+      }] });
+    });
+
+    it("attributes overlapping admissions to the first admitting root regardless of containment", async () => {
+      const kb = path.join(tempDir, "secret-kb");
+      fs.mkdirSync(kb);
+      fs.writeFileSync(path.join(tempDir, ".gitignore"), "secret-kb/other.ts\n");
+      for (const file of ["both.ts", "other.ts", "asset.min.js"]) fs.writeFileSync(path.join(kb, file), file);
+      const result = await collectFiles(tempDir, ["**/*"], createDefaultExcludePatterns(), 100,
+        [kb, "secret-kb", tempDir, "absent-secret-root", path.join(kb, "both.ts")], {
+          maxDepth: -1, maxFilesPerDirectory: 100, collectDiscovery: true,
+        });
+      expect(result.discovery?.roots).toMatchObject([
+        { kind: "primary", ordinal: 0, admittedFiles: 1, overlapFiles: 0, rejectedFiles: { ignore: 1, defaultExclusion: 2 } },
+        { kind: "kb", ordinal: 1, admittedFiles: 1, overlapFiles: 1, rejectedFiles: { defaultExclusion: 1 } },
+        { kind: "kb", ordinal: 2, admittedFiles: 0, overlapFiles: 1 },
+        { kind: "kb", ordinal: 3, unreadableRoots: 1, enumeratedFiles: 0 },
+        { kind: "kb", ordinal: 4, nonDirectoryRoots: 1, enumeratedFiles: 0 },
+      ]);
+      expect(result.files.map(f => [path.basename(f.path), f.sourceRoot])).toEqual([
+        ["both.ts", "primary"], ["both.ts", "primary"], ["other.ts", "kb-1"], ["both.ts", "primary"],
+      ]);
+      expect(JSON.stringify(result.discovery)).not.toMatch(/secret|\.ts|asset|source|gitignore/);
+    });
+
+    it("uses stored identity for multi-root overlap only when opted in", async () => {
+      const roots = ["checkout", "logical"].map(name => path.join(tempDir, name));
+      for (const root of roots) {
+        fs.mkdirSync(root);
+        fs.writeFileSync(path.join(root, "same.ts"), "private-content");
+      }
+      let keyCalls = 0;
+      const scan = (collectDiscovery: boolean) => collectFiles(roots[0], ["**/*.ts"], [], 100, [roots[1]], {
+        collectDiscovery, maxDepth: -1, maxFilesPerDirectory: 100,
+        discoveryFileKey: filePath => { keyCalls++; return path.basename(filePath); },
+      });
+      const legacy = await scan(false);
+      expect(keyCalls).toBe(0);
+      const result = await scan(true);
+      expect(keyCalls).toBe(2);
+      expect(result.files).toEqual(legacy.files.map(file => ({ ...file, sourceRoot: "primary" })));
+      expect(result.discovery?.roots[1]).toMatchObject({ admittedFiles: 0, overlapFiles: 1 });
+    });
+
+    it.each(["file", "directory"])("records unreadable KB %s without changing error propagation", async (kind) => {
+      const primary = path.join(tempDir, "primary");
+      const kb = path.join(tempDir, "kb");
+      const entry = path.join(kb, "vanishing.ts");
+      fs.mkdirSync(primary);
+      fs.mkdirSync(kb);
+      if (kind === "file") fs.writeFileSync(entry, "x");
+      else fs.mkdirSync(entry);
+      const options = {
+        collectDiscovery: true, maxDepth: -1, maxFilesPerDirectory: 100,
+        heartbeat: () => fs.rmSync(entry, { recursive: true, force: true }),
+      };
+      const result = await collectFiles(primary, ["**/*.ts"], [], 100, [kb], options);
+      expect(result.skipped).toEqual([{ path: kb, reason: "excluded" }]);
+      expect(result.discovery?.roots[1]).toMatchObject({ unreadableRoots: 0,
+        rejectedFiles: { unreadable: Number(kind === "file") },
+        prunedDirectories: { unreadable: Number(kind === "directory") },
+      });
+      await expect(collectFiles(path.join(tempDir, "missing"), [], [], 100, [], options)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
+
   describe("portable configured globs", () => {
     it.each([
       ["**/*.cs", ["root.cs", "two/levels/deep.cs"], ["root.CS", "foo.cs/child"]],

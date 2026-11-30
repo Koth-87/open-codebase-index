@@ -136,7 +136,7 @@ Options:
   --force                Rebuild index even if already up to date
   --estimate-only        Estimate indexing cost only
   --dry-run              Estimate tokens for prepared embedding inputs before cache reuse; do not index
-  --verbose              Include detailed final index statistics
+  --verbose              Include aggregate corpus diagnostics on index and dry run; index text also shows skipped-file paths
   --help                 Show this message
 
 Run '${process.argv[1]} eval' and '${process.argv[1]} visualize' for existing behavior.

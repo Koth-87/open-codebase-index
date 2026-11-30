@@ -7,6 +7,8 @@ import {
   indexerCache,
 } from "../src/tools/operation-runtime.js";
 import { implementationLookup, runIndexCodebase } from "../src/tools/operations.js";
+import { executeIndexCodebase } from "../src/tools/execute-common.js";
+import { createCorpusDiagnostics } from "../src/indexer/diagnostics.js";
 import { OperationCancelledError, ProviderRequestError } from "../src/utils/operation-control.js";
 
 function stats(): IndexStats {
@@ -76,6 +78,48 @@ describe("direct index operation progress", () => {
       .resolves.toMatchObject({ kind: "stats" });
 
     expect(setPhase).toHaveBeenCalledWith("embedding");
+  });
+
+  it("requests diagnostics only for verbose writers and parsed dry runs", async () => {
+    const dryRunCost = vi.fn().mockResolvedValue({ filesCount: 1, chunksCount: 1, tokensToEmbed: 10 });
+    const estimateCost = vi.fn().mockResolvedValue({});
+    const index = vi.fn().mockResolvedValue(stats());
+    const forceIndex = vi.fn().mockResolvedValue(stats());
+    defaultProjectRoots.set("jcode", projectRoot);
+    indexerCache.set(key, { dryRunCost, estimateCost, index, forceIndex } as unknown as Indexer);
+    for (const verbose of [undefined, true]) {
+      await runIndexCodebase(undefined, "jcode", { verbose });
+      await runIndexCodebase(undefined, "jcode", { force: true, verbose });
+      await runIndexCodebase(undefined, "jcode", { dryRun: true, verbose });
+      await runIndexCodebase(undefined, "jcode", { estimateOnly: true, dryRun: true, verbose });
+      for (const mock of [index, forceIndex, dryRunCost]) {
+        const options = mock.mock.lastCall?.at(-1);
+        if (verbose) expect(options).toHaveProperty("diagnostics", true);
+        else expect(options).not.toHaveProperty("diagnostics");
+      }
+      expect(estimateCost.mock.lastCall?.[0]).not.toHaveProperty("diagnostics");
+    }
+    for (const mock of [index, forceIndex, dryRunCost, estimateCost]) expect(mock).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps historical path samples out of the new text section and structured details", async () => {
+    const diagnostics = createCorpusDiagnostics("actual-run", { roots: [] });
+    Object.assign(diagnostics.run!, { providerReportedTokens: 3, locallyEstimatedTokens: 5, unknownOriginTokens: 7 });
+    const index = vi.fn().mockResolvedValue({ ...stats(), diagnostics,
+      parseFailures: ["private-path"], skippedFiles: [{ path: "skipped-path", reason: "excluded" }] });
+    defaultProjectRoots.set("jcode", projectRoot);
+    indexerCache.set(key, { index } as unknown as Indexer);
+    const verbose = await executeIndexCodebase(undefined, "jcode", { verbose: true });
+    const [legacy, report] = verbose.text.split("Corpus diagnostics (actual-run)");
+    expect(legacy).toContain("private-path");
+    expect(legacy).toContain("skipped-path");
+    expect(report).toContain("Preparation");
+    expect(report).toContain("providerReportedTokens: 3, locallyEstimatedTokens: 5, unknownOriginTokens: 7");
+    expect(report).not.toMatch(/private-path|skipped-path/);
+    expect(verbose.details).toEqual({ diagnostics });
+    const ordinary = await executeIndexCodebase(undefined, "jcode", {});
+    expect(ordinary.details).toBeUndefined();
+    expect(ordinary.text).not.toContain("Corpus diagnostics");
   });
 
   it("retains a typed provider failure after direct partial indexing completes", async () => {

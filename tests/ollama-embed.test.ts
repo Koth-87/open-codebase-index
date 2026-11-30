@@ -44,6 +44,7 @@ describe("OllamaEmbeddingProvider.embedBatch", () => {
     expect(result.embeddings).toEqual([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]);
     // estimateTokens = ceil(len / 4): "aaa" -> 1, "bbb" -> 1
     expect(result.totalTokensUsed).toBe(2);
+    expect(result.tokenUsage).toEqual({ reported: 0, estimated: 2 });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -52,7 +53,7 @@ describe("OllamaEmbeddingProvider.embedBatch", () => {
 
     const result = await makeProvider().embedBatch([]);
 
-    expect(result).toEqual({ embeddings: [], totalTokensUsed: 0 });
+    expect(result).toEqual({ embeddings: [], totalTokensUsed: 0, tokenUsage: { reported: 0, estimated: 0 } });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -91,6 +92,7 @@ describe("OllamaEmbeddingProvider.embedBatch", () => {
 
     expect(result.embeddings).toEqual([[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]]);
     // 1 batched attempt (404) + 2 per-text fallback requests
+    expect(result.tokenUsage).toEqual({ reported: 0, estimated: 2 });
     expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 

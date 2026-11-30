@@ -92,6 +92,8 @@ export interface EmbeddingResult {
 export interface EmbeddingBatchResult {
   embeddings: number[][];
   totalTokensUsed: number;
+  /** Breakdown of totalTokensUsed for this successful batch. Omitted means unknown origin. */
+  tokenUsage?: { reported: number; estimated: number };
 }
 
 export interface EmbeddingProviderInterface {

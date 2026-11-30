@@ -71,7 +71,7 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
             message: "OpenAI embedding provider returned malformed JSON.",
           });
         }
-        if (!Array.isArray(data.data) || typeof data.usage?.total_tokens !== "number") {
+        if (!Array.isArray(data.data) || !Number.isSafeInteger(data.usage?.total_tokens) || data.usage.total_tokens < 0) {
           throw new ProviderRequestError({
             kind: "malformed_response",
             retryable: true,
@@ -87,6 +87,7 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
         return {
           embeddings,
           totalTokensUsed: data.usage.total_tokens,
+          tokenUsage: { reported: data.usage.total_tokens, estimated: 0 },
         };
       })(), requestSignal.signal);
     } catch (error: unknown) {

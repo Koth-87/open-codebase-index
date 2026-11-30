@@ -1,3 +1,4 @@
+import type { CorpusDiagnostics } from "../indexer/diagnostics.js";
 import { BaseModelInfo } from "../config/schema.js";
 import { getProviderDisplayName, ConfiguredProviderInfo } from "../embeddings/detector.js";
 
@@ -19,13 +20,11 @@ export interface CostEstimate {
 // contacts /api/tags and /api/show); no embeddings are requested and no writes
 // occur.
 //
-// The token sum uses the local estimate (estimateTokens = ceil(len/4)). It
-// equals the live "Tokens used" counter only for providers that report usage
-// on the same basis (ollama counts ceil(len/4)); for providers that report a
-// server tokenizer count (OpenAI, Gemini, custom) it is only an estimate.
+// The token sum is a local estimate, not provider-reported usage.
 //
 // Measures prepared inputs, before cache reuse, retries, or provider failures.
 export interface DryRunEstimate {
+  diagnostics?: CorpusDiagnostics;
   // Prepared documents, including documents that produced no winning chunks.
   filesCount: number;
   chunksCount: number;
@@ -112,16 +111,43 @@ export function formatDryRunEstimate(estimate: DryRunEstimate): string {
   Chunks to embed:  ${estimate.chunksCount.toLocaleString()}
   Tokens to embed:  ${estimate.tokensToEmbed.toLocaleString()}
 
-The "Tokens to embed" value uses the local estimateTokens(text) = ceil(len/4). It
-matches the live "Tokens used" counter only for providers that report usage on the
-same basis (ollama); for providers that report a server tokenizer count (OpenAI,
-Gemini, custom) it is only an estimate.
+The "Tokens to embed" value uses the local estimateTokens(text) = ceil(len/4).
+Live "Tokens used" can include provider-reported counts or local estimates of
+the inputs sent by the adapter, which can differ from the prepared inputs.
 
 This measures prepared inputs before reuse. Even a clean force index can reuse an
 embedding prepared earlier in the run; incremental and shared indexes can also
 reuse existing embeddings. With the same token accounting and no retries, this
 number is an upper bound on the embedding workload.
-`;
+` + (estimate.diagnostics ? `\n${formatCorpusDiagnostics(estimate.diagnostics)}` : "");
+}
+
+// Render only the aggregate report. The surrounding IndexStats may also contain
+// legacy path samples, failure messages and a failed-batches location.
+export function formatCorpusDiagnostics(report: CorpusDiagnostics): string {
+  const counts = (values: Record<string, number>): string => Object.entries(values)
+    .map(([key, count]) => `${key}: ${count}`).join(", ");
+  const reasons = (values: Record<string, number>): string =>
+    counts(Object.fromEntries(Object.entries(values).filter(([, count]) => count > 0))) || "none";
+  const lines = [
+    `Corpus diagnostics (${report.scope})`,
+    "Discovery counts entries seen during traversal, not files inside pruned directories.",
+  ];
+  for (const root of report.discovery.roots) {
+    const { kind, ordinal, rejectedFiles, prunedDirectories, ...totals } = root;
+    lines.push(`  ${kind} ${ordinal}: ${counts(totals)}`,
+      `    Rejected files: ${reasons(rejectedFiles)}`, `    Pruned directories: ${reasons(prunedDirectories)}`);
+  }
+  lines.push(`Preparation (after native parser limits): ${counts(report.preparation)}`);
+  for (const [label, groups] of [
+    ["Language", report.byLanguage], ["File type", report.byFileType], ["Source root", report.bySourceRoot],
+  ] as const) {
+    for (const key of Object.keys(groups).sort()) {
+      lines.push(`  ${label} ${key}: ${counts(groups[key])}`);
+    }
+  }
+  if (report.run) lines.push(`Actual run (token counts from successful batch results): ${counts(report.run)}`);
+  return lines.join("\n");
 }
 
 export function formatBytes(bytes: number): string {

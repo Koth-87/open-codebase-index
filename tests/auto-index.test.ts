@@ -371,6 +371,17 @@ describe("auto-index coordinator", () => {
     expect(indexer.index).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])("requests coordinated writer diagnostics only for verbose=%s", async (verbose) => {
+    const indexer = new MockIndexer();
+    configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
+    await runCoordinatedIndex(projectRoot, "jcode", false, undefined, undefined, undefined, undefined, undefined, verbose);
+    expect(indexer.index).toHaveBeenCalledOnce();
+    const options = indexer.index.mock.lastCall?.[1];
+    if (verbose) expect(options).toHaveProperty("diagnostics", true);
+    else expect(options).not.toHaveProperty("diagnostics");
+    expect(indexer.getIndexFreshness.mock.lastCall?.[0]).not.toHaveProperty("diagnostics");
+  });
+
   it("forwards phase updates to an attached coordinated caller", async () => {
     const indexer = new MockIndexer();
     indexer.index.mockImplementation(async (_onProgress, options) => {

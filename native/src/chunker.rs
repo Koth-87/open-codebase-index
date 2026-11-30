@@ -34,6 +34,10 @@ mod tests {
     #[test]
     fn test_embedding_text() {
         let chunk = CodeChunk {
+            parent_name: None,
+            part_index: None,
+            part_count: None,
+            signature: None,
             content: "function greet() { return 'hello'; }".to_string(),
             start_line: 1,
             start_col: 0,

@@ -17,8 +17,9 @@ export function parseFiles(
   maxMarkupChunks?: number,
   includeTestSyntax?: boolean,
   includeModuleSyntax?: boolean,
+  csharpMaxBytes?: number,
 ): ParsedFile[] {
-  const result = native.parseFiles(files, linesPerChunk, maxMarkupChunks, includeTestSyntax, includeModuleSyntax);
+  const result = native.parseFiles(files, linesPerChunk, maxMarkupChunks, includeTestSyntax, includeModuleSyntax, csharpMaxBytes);
   return result.map((f: any) => ({
     path: f.path,
     chunks: f.chunks.map(mapChunk),
@@ -52,6 +53,9 @@ function mapChunk(c: any): CodeChunk {
     chunkType: (c.chunkType ?? c.chunk_type) as ChunkType,
     name: c.name ?? undefined,
     language: c.language,
+    ...(c.signature && { signature: c.signature }),
+    ...(c.parentName && { parentName: c.parentName }),
+    ...(c.partCount && { partCount: c.partCount, partIndex: c.partIndex }),
   };
 }
 
@@ -76,7 +80,7 @@ export function extractApiUsages(content: string, language: string): ApiUsageExt
 }
 
 export function generateChunkId(filePath: string, chunk: CodeChunk): string {
-  const sourceColumns = chunk.language === "xml" || chunk.language === "svg"
+  const sourceColumns = chunk.signature || chunk.language === "xml" || chunk.language === "svg"
     ? `:${chunk.startCol ?? 0}:${chunk.endCol ?? 0}`
     : "";
   const hash = hashContent(

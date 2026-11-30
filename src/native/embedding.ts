@@ -72,6 +72,11 @@ function getEmbeddingHeaderParts(chunk: CodeChunk, filePath: string, purposeHint
     parts.push(`in ${fileName}`);
   }
 
+  if (chunk.parentName) parts.push(`Parent: ${chunk.parentName}`);
+  // Continuations need their declaration signature; the first unit usually contains it already.
+  const signature = chunk.signature?.replace(/\s+/g, " ").trim();
+  if (signature && !chunk.content.replace(/\s+/g, " ").includes(signature)) parts.push(`Signature: ${signature}`);
+
   const semanticHints = chunk.chunkType === "element"
     ? []
     : extractSemanticHints(chunk.name || "", chunk.content, purposeHints);

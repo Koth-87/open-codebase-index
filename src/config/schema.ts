@@ -102,6 +102,7 @@ export interface IndexingConfig {
    * AST-parsed languages are unchanged.
    */
   linesPerChunk: number;
+  chunking?: { csharp?: { strategy: "legacy" | "declarations"; maxBytes?: number } };
   gitBlame: {
     enabled: boolean;
   };
@@ -280,6 +281,24 @@ function parseIndexPath(value: unknown): { indexPath?: string } {
   return { indexPath: path.normalize(expanded) };
 }
 
+export const DEFAULT_CSHARP_DECLARATION_BYTES = 4096;
+
+function parseChunking(raw: unknown): IndexingConfig["chunking"] {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("indexing.chunking must be an object.");
+  if (!("csharp" in raw)) return {};
+  const cs = raw.csharp;
+  if (!cs || typeof cs !== "object" || Array.isArray(cs) || !("strategy" in cs)
+    || (cs.strategy !== "legacy" && cs.strategy !== "declarations")) {
+    throw new Error("indexing.chunking.csharp.strategy must be 'legacy' or 'declarations'.");
+  }
+  const bytes = "maxBytes" in cs ? cs.maxBytes : undefined;
+  if (bytes !== undefined && (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 256 || bytes > 65536)) {
+    throw new Error("indexing.chunking.csharp.maxBytes must be an integer between 256 and 65536.");
+  }
+  return { csharp: { strategy: cs.strategy, ...(bytes !== undefined && { maxBytes: bytes }) } };
+}
+
 export function parseConfig(raw: unknown): ParsedCodebaseIndexConfig {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const embeddingProviderValue = getResolvedString(input.embeddingProvider, "$root.embeddingProvider");
@@ -305,6 +324,7 @@ export function parseConfig(raw: unknown): ParsedCodebaseIndexConfig {
     ? Math.min(0xffff_ffff, Math.max(1, Math.floor(rawIndexing.maxChunksPerFile)))
     : defaultIndexing.maxChunksPerFile;
   const indexing: IndexingConfig & { includeIgnored: string[]; includeExcluded: string[] } = {
+    ...(rawIndexing.chunking !== undefined && { chunking: parseChunking(rawIndexing.chunking) }),
     mode: rawIndexing.mode === "structural" || rawIndexing.mode === "hybrid"
       ? rawIndexing.mode
       : defaultIndexing.mode,

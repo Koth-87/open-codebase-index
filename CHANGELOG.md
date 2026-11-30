@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional C# declaration-aware chunking (`indexing.chunking.csharp.strategy: "declarations"`) indexes type headers and complete members where they fit, with contextualized parts for oversized declarations. The legacy strategy remains the default.
+
 - Actual-run corpus diagnostics separate provider-reported embedding tokens, local estimates, and batch totals of unknown origin without changing ordinary token totals.
 - `embedding.enrichment.purposeHints` can disable speculative categories in document embeddings while retaining signatures and source context. The default preserves existing prompts. A normal incremental index applies a change, reusing vectors for unchanged inputs.
 

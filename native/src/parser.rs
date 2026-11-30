@@ -98,6 +98,7 @@ pub fn parse_files_parallel(
     max_markup_chunks: Option<usize>,
     include_test_syntax: bool,
     include_module_syntax: bool,
+    csharp_max_bytes: Option<usize>,
 ) -> Result<Vec<ParsedFile>> {
     let results: Vec<ParsedFile> = files
         .par_iter()
@@ -125,6 +126,7 @@ pub fn parse_files_parallel(
                 max_markup_chunks,
                 test_syntax.as_mut(),
                 module_syntax.as_mut(),
+                csharp_max_bytes,
             );
             let (chunks, symbols, parse_failed) = match parsed {
                 Ok((chunks, symbols)) => (chunks, symbols, false),
@@ -157,6 +159,7 @@ fn parse_file_with_symbols_internal(
     max_markup_chunks: Option<usize>,
     test_syntax: Option<&mut TestSyntaxData>,
     module_syntax: Option<&mut ModuleSyntaxData>,
+    csharp_max_bytes: Option<usize>,
 ) -> Result<(Vec<CodeChunk>, Vec<ParsedSymbol>)> {
     let ext = Path::new(file_path)
         .extension()
@@ -215,7 +218,10 @@ fn parse_file_with_symbols_internal(
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| anyhow!("Failed to parse file: {}", file_path))?;
-    let chunks = extract_chunks(&tree, content, &language, lines_per_chunk)?;
+    let chunks = match (language, csharp_max_bytes) {
+        (Language::CSharp, Some(limit)) => crate::csharp::chunks(&tree, content, limit),
+        _ => extract_chunks(&tree, content, &language, lines_per_chunk)?,
+    };
     let symbols = extract_symbols(&tree, content, &language);
     let include_constructor_owners = test_syntax.is_some();
     if let Some(syntax) = test_syntax {
@@ -542,6 +548,10 @@ fn extract_semantic_nodes(
                 };
 
                 let chunk = CodeChunk {
+                    part_index: None,
+                    part_count: None,
+                    parent_name: None,
+                    signature: None,
                     content: content.to_string(),
                     start_line,
                     start_col,
@@ -1500,7 +1510,11 @@ fn split_large_chunk(chunk: CodeChunk, chunks: &mut Vec<CodeChunk>) {
         if sub_content.len() >= MIN_CHUNK_SIZE {
             chunks.push(CodeChunk {
                 content: sub_content,
+                parent_name: None,
+                signature: None,
                 start_line: chunk.start_line + start as u32,
+                part_index: None,
+                part_count: None,
                 start_col: if start == 0 { chunk.start_col } else { 0 },
                 end_line: chunk.start_line + end as u32 - 1,
                 end_col: if end == total_lines {
@@ -1607,7 +1621,11 @@ fn chunk_by_lines(content: &str, language: &Language, lines_per_chunk: usize) ->
         if !sub_content.trim().is_empty() {
             chunks.push(CodeChunk {
                 content: sub_content,
+                parent_name: None,
+                signature: None,
                 start_line: start as u32 + 1,
+                part_index: None,
+                part_count: None,
                 start_col: 0,
                 end_line: end as u32,
                 end_col: lines[end - 1].len() as u32,
@@ -1646,7 +1664,7 @@ exports.generator = function*(parameter) { yield parameter; };";
             "expressions.tsx",
         ] {
             let (_chunks, symbols) =
-                parse_file_with_symbols_internal(path, source, 30, None, None, None).unwrap();
+                parse_file_with_symbols_internal(path, source, 30, None, None, None, None).unwrap();
             let names = [
                 "getCallers",
                 "loadNamed",
@@ -1708,7 +1726,7 @@ val answer: Int = 7"#;
         );
         for path in ["nested.kt", "nested.kts"] {
             let (chunks, symbols) =
-                parse_file_with_symbols_internal(path, source, 30, None, None, None).unwrap();
+                parse_file_with_symbols_internal(path, source, 30, None, None, None, None).unwrap();
             let expected = vec![
                 ("Named", "class_declaration"),
                 ("Factory", "class_declaration"),
@@ -1958,7 +1976,7 @@ class Greeter {
 	"#;
 
         let (_chunks, symbols) =
-            parse_file_with_symbols_internal("arrows.ts", content, 30, None, None, None)
+            parse_file_with_symbols_internal("arrows.ts", content, 30, None, None, None, None)
                 .expect("should parse TypeScript arrow functions");
 
         let arrow_names: Vec<String> = symbols
@@ -1989,7 +2007,7 @@ class Greeter {
 	"#;
 
         let (_chunks, symbols) =
-            parse_file_with_symbols_internal("animal.ts", content, 30, None, None, None)
+            parse_file_with_symbols_internal("animal.ts", content, 30, None, None, None, None)
                 .expect("should parse exported abstract class");
 
         assert!(symbols.iter().any(|symbol| {
@@ -2316,9 +2334,16 @@ module Rack
 end
 "#;
 
-        let (_, symbols) =
-            parse_file_with_symbols_internal("rack/protection.rb", content, 30, None, None, None)
-                .expect("should parse nested Ruby modules");
+        let (_, symbols) = parse_file_with_symbols_internal(
+            "rack/protection.rb",
+            content,
+            30,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("should parse nested Ruby modules");
         assert!(
             symbols
                 .iter()

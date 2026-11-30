@@ -5,6 +5,7 @@ mod bindings;
 mod call_extractor;
 mod chunker;
 mod community;
+mod csharp;
 mod db;
 mod hasher;
 mod inverted_index;
@@ -68,13 +69,18 @@ pub fn parse_files(
     max_markup_chunks: Option<u32>,
     include_test_syntax: Option<bool>,
     include_module_syntax: Option<bool>,
+    csharp_max_bytes: Option<u32>,
 ) -> Result<Vec<ParsedFile>> {
+    if csharp_max_bytes.is_some_and(|n| n < 4) {
+        return Err(Error::from_reason("csharpMaxBytes must be at least 4"));
+    }
     parser::parse_files_parallel(
         files,
         lines_per_chunk.unwrap_or(DEFAULT_LINES_PER_CHUNK) as usize,
         max_markup_chunks.map(|value| value as usize),
         include_test_syntax.unwrap_or(false),
         include_module_syntax.unwrap_or(false),
+        csharp_max_bytes.map(|n| n as usize),
     )
     .map_err(|e| Error::from_reason(e.to_string()))
 }
@@ -347,6 +353,10 @@ pub struct ParsedSymbol {
 
 #[napi(object)]
 pub struct CodeChunk {
+    pub part_index: Option<u32>,
+    pub part_count: Option<u32>,
+    pub parent_name: Option<String>,
+    pub signature: Option<String>,
     pub content: String,
     pub start_line: u32,
     pub start_col: u32,

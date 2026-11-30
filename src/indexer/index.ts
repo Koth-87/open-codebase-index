@@ -7,7 +7,7 @@ import { promisify } from "util";
 import PQueue from "p-queue";
 import pRetry from "p-retry";
 
-import { type EmbeddingBatchConfig, type EmbeddingFallbackConfig, ParsedCodebaseIndexConfig, type RerankerConfig } from "../config/schema.js";
+import { DEFAULT_CSHARP_DECLARATION_BYTES, type EmbeddingBatchConfig, type EmbeddingFallbackConfig, ParsedCodebaseIndexConfig, type RerankerConfig } from "../config/schema.js";
 import { ConfiguredProviderInfo, resolveConfiguredEmbeddingProvider } from "../embeddings/detector.js";
 import { EmbeddingFallbackError, reportEmbeddingFallback } from "../embeddings/fallback.js";
 import { embeddingContract, embeddingKey, metadataHashes, EMBEDDING_STRATEGY_VERSION } from "./embedding-identity.js";
@@ -1966,6 +1966,20 @@ export class Indexer {
     return this.config.embedding?.enrichment?.purposeHints ?? true;
   }
 
+  private get csharpMaxBytes(): number | undefined {
+    const cs = this.config.indexing.chunking?.csharp;
+    return cs?.strategy === "declarations" ? cs.maxBytes ?? DEFAULT_CSHARP_DECLARATION_BYTES : undefined;
+  }
+
+  private get csharpPolicy(): string {
+    return this.csharpMaxBytes === undefined ? "" : `cs-declarations-v1:${this.csharpMaxBytes}`;
+  }
+
+  private selectedFileProof(file: string, hash: string, selection: string): string {
+    const base = selection ? `${hash}:${selection}` : hash;
+    return this.csharpPolicy && path.extname(file).toLowerCase() === ".cs" ? `${base}:${this.csharpPolicy}` : base;
+  }
+
   private fileSelectionProof(contract: string, catalogIdentity = this.getBranchCatalogIdentity()): string {
     const indexing = this.config.indexing;
     // Global catalogs share one file-hash map. A sibling's completed file (or
@@ -2028,6 +2042,7 @@ export class Indexer {
     database: Database,
     catalogIdentity = this.getBranchCatalogIdentity(),
   ): boolean {
+    if ((database.getMetadata(this.getBranchMigrationMetadataKey("index.csharpPolicy", catalogIdentity)) ?? "") !== this.csharpPolicy) return false;
     if (this.configuredProviderInfo && this.config.indexing.mode !== "structural"
       && database.getMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection", catalogIdentity))
         !== this.fileSelectionProof(embeddingContract(this.configuredProviderInfo, this.config.embeddingFallback), catalogIdentity)) return false;
@@ -3450,7 +3465,9 @@ export class Indexer {
     contextLines: number,
     markupContentCache: MarkupChunkContentCache,
   ): Promise<{ content: string; startLine: number; endLine: number }> {
-    if (isMarkupFilePath(filePath)) {
+    const isMarkup = isMarkupFilePath(filePath);
+    const declarationSource = this.csharpMaxBytes !== undefined && path.extname(filePath).toLowerCase() === ".cs";
+    if (isMarkup || declarationSource) {
       let pending = markupContentCache.get(filePath);
       if (!pending) {
         pending = fsPromises.readFile(filePath, "utf-8").then((content) => {
@@ -3458,11 +3475,13 @@ export class Indexer {
             [{ path: filePath, content }],
             this.config.indexing.linesPerChunk,
             this.config.indexing.maxChunksPerFile,
+            false, false, this.csharpMaxBytes,
           );
           if (!parsed || parsed.parseFailed) {
+            if (!isMarkup) return new Map<string, string>();
             throw new Error("Markup could not be parsed for retrieval");
           }
-          return new Map(parsed.chunks.map((chunk) => [
+          return new Map(parsed.chunks.filter((chunk) => isMarkup || chunk.signature).map((chunk) => [
             `${chunk.startLine}:${chunk.endLine}:${generateChunkHash(chunk)}`,
             chunk.content,
           ]));
@@ -3471,12 +3490,12 @@ export class Indexer {
       }
       const chunks = await pending;
       const content = chunks.get(`${metadata.startLine}:${metadata.endLine}:${metadata.hash}`);
-      if (content === undefined) {
+      if (isMarkup && content === undefined) {
         throw new Error("Indexed markup chunk no longer matches the source; reindex the file");
       }
       // Source coordinates identify the chunk, but raw context lines can contain
       // hidden text or geometry. Only the parser's semantic content is exposed.
-      return { content, startLine: metadata.startLine, endLine: metadata.endLine };
+      if (content !== undefined) return { content, startLine: metadata.startLine, endLine: metadata.endLine };
     }
 
     const source = await fsPromises.readFile(filePath, "utf-8");
@@ -4808,7 +4827,7 @@ export class Indexer {
     const sources = readable.filter(({ descriptor }) => path.extname(descriptor.storedPath).toLowerCase() !== ".pdf");
     const preparedSources = await prepareDocuments(
       sources.map(({ descriptor, bytes }) => ({ path: descriptor.storedPath, bytes })),
-      linesPerChunk, signal, maxChunksPerFile, true,
+      linesPerChunk, signal, maxChunksPerFile, true, this.csharpMaxBytes,
     );
     const byPath = new Map(preparedSources.map((prepared) => [prepared.path, prepared]));
     const entries = await Promise.all(readable.map(async ({ descriptor, bytes }) => {
@@ -4843,7 +4862,8 @@ export class Indexer {
       if (!chunks.length) counts.zeroParserOutputFiles++;
       if (isMarkupFilePath(parsed.path)) counts.markupFilesWithNativeCap++;
     }
-    if (parsed.kind === "source" && fallbackToTextOnMaxChunks && !isMarkupFilePath(parsed.path) && chunks.length > maxChunksPerFile) {
+    const declarations = chunks.some((chunk) => chunk.signature);
+    if (parsed.kind === "source" && fallbackToTextOnMaxChunks && !declarations && !isMarkupFilePath(parsed.path) && chunks.length > maxChunksPerFile) {
       chunks = parseFileAsText(parsed.path, sourceContent, linesPerChunk);
       if (counts) {
         counts.textFallbackFiles++;
@@ -4853,6 +4873,16 @@ export class Indexer {
     }
     // Resolve source-ID ties before building prompts: parser labels can differ at identical coordinates.
     const selected = selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly, counts);
+    if (counts && declarations) {
+      counts.csharpDeclarationFiles++;
+      for (const chunk of chunks) {
+        if (!chunk.signature) continue;
+        counts.csharpOutputUnits++;
+        if (chunk.partIndex === 1) counts.csharpSplitDeclarations++;
+        if (chunk.partCount) counts.csharpSplitUnits++;
+      }
+      counts.csharpSelectedUnits += selected.filter((chunk) => chunk.signature).length;
+    }
     const winners = deduplicateLastById(selected.map((chunk) => ({
       id: this.getPreparedChunkId(chunk.documentLocation
         ? generatePreparedChunkId(parsed.path, chunk, hashContent)
@@ -5006,6 +5036,8 @@ export class Indexer {
       : null;
     const contract = isStructural ? "" : embeddingContract(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), this.config.embeddingFallback);
     const selection = isStructural ? "" : this.fileSelectionProof(contract);
+    const policyKey = this.getBranchMigrationMetadataKey("index.csharpPolicy");
+    const policyChanged = (database.getMetadata(policyKey) ?? "") !== this.csharpPolicy;
     throwIfOperationAborted(signal);
     const materializedCommit = isGitRepo(this.materializedProjectRoot)
       ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
@@ -5228,7 +5260,7 @@ export class Indexer {
         });
         continue;
       }
-      const fileProof = isStructural ? currentHash : `${currentHash}:${selection}`;
+      const fileProof = this.selectedFileProof(storedPath, currentHash, selection);
       currentFileHashes.set(storedPath, fileProof);
       const descriptor: ChangedFileDescriptor = {
         storedPath,
@@ -5239,7 +5271,8 @@ export class Indexer {
       };
       allFileDescriptors.set(storedPath, descriptor);
 
-      const cachedHashMatches = this.fileHashCache.get(storedPath) === fileProof;
+      const cachedHashMatches = this.fileHashCache.get(storedPath) === fileProof
+        && !(policyChanged && path.extname(storedPath).toLowerCase() === ".cs");
       if (!cachedHashMatches) graphRefresh.recordSourceChange(storedPath);
       const needsCallGraphRefresh = cachedHashMatches && graphRefresh.cachedSourceNeedsRefresh(storedPath, hasPhpOrCFamilyChunks);
       const requiresSwiftParserUpgrade =
@@ -5334,7 +5367,7 @@ export class Indexer {
       }
       if (
         restrictExistingChunksToBranch &&
-        this.isFileInProjectRoot(metadata.filePath) &&
+        (this.isFileInProjectRoot(metadata.filePath) || path.extname(metadata.filePath).toLowerCase() === ".cs") &&
         !previousBranchChunkIdSet.has(key)
       ) {
         continue;
@@ -5411,6 +5444,7 @@ export class Indexer {
           this.config.indexing.maxChunksPerFile,
           false,
           true,
+          this.csharpMaxBytes,
         )[0];
         return {
           content,
@@ -5992,6 +6026,7 @@ export class Indexer {
         }
         saveBranchMigrationVersions(database, migrationSuffix);
         if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
+        if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
         this.saveBranchCommit(database, indexedCommit);
         if (isStructural) this.saveStructuralIndexMetadata();
         else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
@@ -6086,6 +6121,7 @@ export class Indexer {
       }
       saveBranchMigrationVersions(database, migrationSuffix);
       if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
+      if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
       this.saveBranchCommit(database, indexedCommit);
       if (isStructural) this.saveStructuralIndexMetadata();
       else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
@@ -6938,7 +6974,7 @@ export class Indexer {
     for (const [filePath, currentHash] of currentFileHashes) {
       throwIfOperationAborted(options.signal);
       const sourceHash = path.extname(filePath).toLowerCase() === ".pdf" ? hashContent(`${currentHash}:${PDF_EXTRACTION_VERSION}`) : currentHash;
-      if (cachedFileHashes.get(filePath) !== (selection ? `${sourceHash}:${selection}` : sourceHash)) {
+      if (cachedFileHashes.get(filePath) !== this.selectedFileProof(filePath, sourceHash, selection)) {
         return { readable: true, current: false, reason: "files-changed" };
       }
       comparedHashes += 1;
@@ -7411,7 +7447,7 @@ export class Indexer {
               throw new Error("Retry source is missing or unreadable. Run index_codebase to refresh it.");
             }
             if (path.extname(file).toLowerCase() === ".pdf") hash = hashContent(`${hash}:${PDF_EXTRACTION_VERSION}`);
-            observedProofs.set(file, `${hash}:${selection}`);
+            observedProofs.set(file, this.selectedFileProof(file, hash, selection));
           }
           if (chunk.fileProof !== observedProofs.get(file) || chunk.catalogKey !== this.getBranchCatalogKey()) {
             throw new Error("Retry source or catalog changed. Run index_codebase to regenerate pending inputs.");

@@ -676,6 +676,10 @@ fn create_chunk(
     name: &str,
 ) -> CodeChunk {
     CodeChunk {
+        parent_name: None,
+        part_index: None,
+        part_count: None,
+        signature: None,
         content,
         start_line,
         start_col,

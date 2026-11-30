@@ -58,6 +58,22 @@ This changes earlier whole-section replacement behavior for the five ordinary se
 }
 ```
 
+## C# declaration chunking
+
+For C# declaration boundaries, configure the parser separately from embedding enrichment:
+
+```json
+{
+  "indexing": {
+    "chunking": { "csharp": { "strategy": "declarations", "maxBytes": 4096 } }
+  }
+}
+```
+
+The default `legacy` strategy is unchanged. `declarations` stores type headers and individual members rather than duplicating the entire type body. Attributes stay with the declaration; contextual parent names and bounded signatures in embedding headers are metadata, not extra source lines. Partial types stay in their original files. Multi-variable fields stay together under the first variable's name. Files with syntax errors use bounded source slices rather than inferred ownership.
+
+`maxBytes` is a UTF-8 **source** limit (integer 256 to 65,536, default 4,096), not a token budget or a limit on the generated embedding header. Oversized declarations split at syntax boundaries where possible, with newline and UTF-8-safe byte splits as fallbacks. `maxChunksPerFile` still applies: recognized declaration units are sampled rather than replaced by generic line blocks. Use verbose dry-run diagnostics to compare C# output units, selected units and subdivision before indexing. Changing strategy or effective size requires normal incremental indexing of each affected catalog, not a force rebuild. Switching back to `legacy` and indexing reverses the policy.
+
 ## Embedding enrichment
 
 Set `embedding.enrichment.purposeHints` to `false` to omit inferred categories such as `password handling` or `React hooks` from document embedding inputs. The default is `true`, which preserves existing inputs. Only JSON booleans are accepted. This setting merges independently of `embedding.batch`.

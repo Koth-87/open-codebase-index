@@ -4,6 +4,10 @@ export interface FileInput {
 }
 
 export interface CodeChunk {
+  parentName?: string;
+  signature?: string;
+  partIndex?: number;
+  partCount?: number;
   content: string;
   startLine: number;
   startCol?: number;

@@ -4518,19 +4518,22 @@ export class Indexer {
     };
   }
 
-  private saveIndexMetadata(provider: ConfiguredProviderInfo): void {
+  private saveIndexMetadata(provider: ConfiguredProviderInfo | null): void {
     if (!this.database) return;
 
     const now = new Date().toISOString();
     const existingCreatedAt = this.database.getMetadata("index.createdAt");
-    const completeProjectEmbeddingStrategyReset = !this.hasProjectForceReembedPending();
+    const completeProjectEmbeddingStrategyReset = provider !== null && !this.hasProjectForceReembedPending();
 
     this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
     this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
-    this.database.setMetadata("index.embeddingProvider", provider.provider);
-    this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
-    this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
-    this.database.setMetadata("index.embeddingContract", embeddingContract(provider, this.config.embeddingFallback));
+    // Keep the write order: after commit, a failed statement leaves earlier writes durable.
+    if (provider !== null) {
+      this.database.setMetadata("index.embeddingProvider", provider.provider);
+      this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
+      this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
+      this.database.setMetadata("index.embeddingContract", embeddingContract(provider, this.config.embeddingFallback));
+    }
     this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
     if (this.localModuleResolutionConfigHash !== null) {
       this.database.setMetadata(
@@ -4539,40 +4542,24 @@ export class Indexer {
       );
     }
     this.saveScipTypeScriptMetadata();
-    if (this.config.scope === "global") {
-      if (completeProjectEmbeddingStrategyReset) {
-        this.database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+    if (provider !== null) {
+      if (this.config.scope === "global") {
+        if (completeProjectEmbeddingStrategyReset) {
+          this.database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+        }
+        this.database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
+        if (completeProjectEmbeddingStrategyReset) {
+          this.database.deleteMetadata(this.getProjectForceReembedMetadataKey());
+        }
+      } else {
+        this.database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
       }
-      this.database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
-      if (completeProjectEmbeddingStrategyReset) {
-        this.database.deleteMetadata(this.getProjectForceReembedMetadataKey());
-      }
-    } else {
-      this.database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
     }
     this.database.setMetadata("index.updatedAt", now);
 
     if (!existingCreatedAt) {
       this.database.setMetadata("index.createdAt", now);
     }
-  }
-
-  private saveStructuralIndexMetadata(): void {
-    if (!this.database) return;
-    const now = new Date().toISOString();
-    const existingCreatedAt = this.database.getMetadata("index.createdAt");
-    this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
-    this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
-    this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
-    if (this.localModuleResolutionConfigHash !== null) {
-      this.database.setMetadata(
-        this.getLocalModuleResolutionConfigMetadataKey(),
-        this.localModuleResolutionConfigHash,
-      );
-    }
-    this.saveScipTypeScriptMetadata();
-    this.database.setMetadata("index.updatedAt", now);
-    if (!existingCreatedAt) this.database.setMetadata("index.createdAt", now);
   }
 
   private saveScipTypeScriptMetadata(): void {
@@ -6082,7 +6069,7 @@ export class Indexer {
         if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
         saveFilePolicies();
         this.saveBranchCommit(database, indexedCommit);
-        if (isStructural) this.saveStructuralIndexMetadata();
+        if (isStructural) this.saveIndexMetadata(null);
         else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
         this.indexCompatibility = { compatible: true };
         if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
@@ -6178,7 +6165,7 @@ export class Indexer {
       if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
       if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
       this.saveBranchCommit(database, indexedCommit);
-      if (isStructural) this.saveStructuralIndexMetadata();
+      if (isStructural) this.saveIndexMetadata(null);
       else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
       this.indexCompatibility = { compatible: true };
 
@@ -6312,17 +6299,35 @@ export class Indexer {
     return intersection / union;
   }
 
-  private getBranchPrefilterState(
+  private prepareRetrievalPrefilters(
     database: Database,
-    branchChunkIds: Set<string> | null,
+    filterByBranch: boolean,
+    options: Pick<SearchFilterOptions, "blameSince" | "blameUntil"> | undefined,
+    includeBranchSymbols = false,
   ): {
+    branchChunkIds: Set<string> | null;
+    branchSymbolIds: Set<string> | null;
+    temporalChunkIds: Set<string> | null;
     hasInitializedBranchCatalog: boolean;
     shouldPrefilterByBranch: boolean;
   } {
+    let branchChunkIds: Set<string> | null = null;
+    let branchSymbolIds: Set<string> | null = null;
+    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
+      const branchCatalogKeys = this.getBranchCatalogKeys();
+      branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
+      if (includeBranchSymbols) {
+        branchSymbolIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchSymbolIds(branchKey)));
+      }
+    }
+    const temporalChunkIds = this.getTemporalChunkIds(database, options);
     const hasInitializedBranchCatalog = branchChunkIds !== null
       && (database.getAllBranches().length > 0
         || database.getMetadata(this.getCallGraphResolutionMetadataKey()) !== null);
     return {
+      branchChunkIds,
+      branchSymbolIds,
+      temporalChunkIds,
       hasInitializedBranchCatalog,
       shouldPrefilterByBranch: branchChunkIds !== null
         && (this.config.scope === "global" || hasInitializedBranchCatalog),
@@ -6561,16 +6566,8 @@ export class Indexer {
     const embeddingMs = performance.now() - embeddingStartTime;
 
     const prefilterStartTime = performance.now();
-    let branchChunkIds: Set<string> | null = null;
-    let branchSymbolIds: Set<string> | null = null;
-    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
-      const branchCatalogKeys = this.getBranchCatalogKeys();
-      branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
-      branchSymbolIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchSymbolIds(branchKey)));
-    }
-    const temporalChunkIds = this.getTemporalChunkIds(database, options);
-    const { hasInitializedBranchCatalog, shouldPrefilterByBranch } =
-      this.getBranchPrefilterState(database, branchChunkIds);
+    const { branchChunkIds, branchSymbolIds, temporalChunkIds, hasInitializedBranchCatalog, shouldPrefilterByBranch } =
+      this.prepareRetrievalPrefilters(database, filterByBranch, options, /* includeBranchSymbols */ true);
     const prefilterMs = performance.now() - prefilterStartTime;
 
     const vectorStartTime = performance.now();
@@ -7690,15 +7687,8 @@ export class Indexer {
     this.logger.recordEmbeddingApiCall(tokensUsed);
 
     const prefilterStartTime = performance.now();
-    let branchChunkIds: Set<string> | null = null;
-    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
-      branchChunkIds = new Set(
-        this.getBranchCatalogKeys().flatMap((branchKey) => database.getBranchChunkIds(branchKey))
-      );
-    }
-    const temporalChunkIds = this.getTemporalChunkIds(database, options);
-    const { hasInitializedBranchCatalog, shouldPrefilterByBranch } =
-      this.getBranchPrefilterState(database, branchChunkIds);
+    const { branchChunkIds, temporalChunkIds, hasInitializedBranchCatalog, shouldPrefilterByBranch } =
+      this.prepareRetrievalPrefilters(database, filterByBranch, options);
     const prefilterMs = performance.now() - prefilterStartTime;
 
     const vectorStartTime = performance.now();
@@ -7914,25 +7904,10 @@ export class Indexer {
         const current = queue[queueIndex++];
         if (current.depth >= maxDepth) continue;
 
-        const currentSymbol = symbolsById.get(current.symbolId);
-        if (!currentSymbol) continue;
         for (const edge of database.getCallees(current.symbolId, branchKey)) {
           throwIfOperationAborted(options.signal);
-          let nextSymbolId: string | undefined;
-
-          if (edge.toSymbolId && symbolsById.has(edge.toSymbolId)) {
-            nextSymbolId = edge.toSymbolId;
-          } else if (edge.toSymbolId === undefined) {
-            const caseInsensitive = CASE_INSENSITIVE_LANGUAGES.has(currentSymbol.language);
-            const matchingTargets = symbols.filter((candidate) => caseInsensitive
-              ? candidate.name.toLowerCase() === edge.targetName.toLowerCase()
-              : candidate.name === edge.targetName);
-            if (matchingTargets.length === 1) {
-              nextSymbolId = matchingTargets[0].id;
-            }
-          }
-
-          if (!nextSymbolId || visited.has(nextSymbolId)) continue;
+          const nextSymbolId = edge.toSymbolId;
+          if (!edge.isResolved || !nextSymbolId || !symbolsById.has(nextSymbolId) || visited.has(nextSymbolId)) continue;
           visited.add(nextSymbolId);
           parentBySymbolId.set(nextSymbolId, {
             parentId: current.symbolId,

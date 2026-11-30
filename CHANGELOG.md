@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Auxiliary config watcher recovery**: Deliver confirmed external config deletions after switching to polling, even when the project's source ignore file is temporarily unreadable.
+- **Evaluation sweeps**: Preserve fixed search overrides on axes that are not swept.
+- **Call paths**: Report only chains supported by resolved calls in the branch call graph. Unresolved call sites remain available as direct evidence.
+
 - Partial project `embedding` settings retain unrelated global batch limits. MCP knowledge-base operations launched with `--config` use the selected file and its index settings instead of switching to the host configuration.
 
 - Hybrid dry runs count the same winning chunks as the writer, including when parser labels share a source ID or a file is admitted through overlapping knowledge bases. Token estimates describe prepared inputs before embedding reuse.

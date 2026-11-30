@@ -70,6 +70,7 @@ pub fn parse_files(
     include_test_syntax: Option<bool>,
     include_module_syntax: Option<bool>,
     csharp_max_bytes: Option<u32>,
+    xml_subtree: Option<XmlSubtreePolicy>,
 ) -> Result<Vec<ParsedFile>> {
     if csharp_max_bytes.is_some_and(|n| n < 4) {
         return Err(Error::from_reason("csharpMaxBytes must be at least 4"));
@@ -81,6 +82,7 @@ pub fn parse_files(
         include_test_syntax.unwrap_or(false),
         include_module_syntax.unwrap_or(false),
         csharp_max_bytes.map(|n| n as usize),
+        xml_subtree,
     )
     .map_err(|e| Error::from_reason(e.to_string()))
 }
@@ -306,10 +308,28 @@ impl VectorStore {
 pub struct FileInput {
     pub path: String,
     pub content: String,
+    pub language: Option<String>,
+}
+
+#[napi(object)]
+pub struct XmlSubtreePolicy {
+    pub paths: Vec<String>,
+    pub identity_attributes: Option<Vec<String>>,
+    pub identity_children: Option<Vec<String>>,
+    pub max_bytes: Option<u32>,
+}
+
+#[napi(object)]
+pub struct XmlSubtreeMetrics {
+    pub generated: u32,
+    pub sampled: u32,
+    pub split: u32,
+    pub matched: u32,
 }
 
 #[napi(object)]
 pub struct ParsedFile {
+    pub xml_subtree: Option<XmlSubtreeMetrics>,
     pub path: String,
     pub chunks: Vec<CodeChunk>,
     pub symbols: Vec<ParsedSymbol>,

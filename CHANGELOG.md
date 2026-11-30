@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional XML subtree retrieval units with namespace-aware boundary paths, identity attributes or child elements, byte-bounded parts, and coverage diagnostics. Admitted XML-derived extensions can be routed to the XML parser via `indexing.languageOverrides`; existing XML and SVG defaults are unchanged.
+
 - Optional C# declaration-aware chunking (`indexing.chunking.csharp.strategy: "declarations"`) indexes type headers and complete members where they fit, with contextualized parts for oversized declarations. The legacy strategy remains the default.
 
 - Actual-run corpus diagnostics separate provider-reported embedding tokens, local estimates, and batch totals of unknown origin without changing ordinary token totals.

@@ -73,6 +73,7 @@ function getEmbeddingHeaderParts(chunk: CodeChunk, filePath: string, purposeHint
   }
 
   if (chunk.parentName) parts.push(`Parent: ${chunk.parentName}`);
+  if (chunk.language === "xml" && chunk.partCount && chunk.partCount > 1) parts.push(`Subtree part ${chunk.partIndex}/${chunk.partCount}`);
   // Continuations need their declaration signature; the first unit usually contains it already.
   const signature = chunk.signature?.replace(/\s+/g, " ").trim();
   if (signature && !chunk.content.replace(/\s+/g, " ").includes(signature)) parts.push(`Signature: ${signature}`);

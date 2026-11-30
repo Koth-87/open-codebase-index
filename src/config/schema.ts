@@ -1,5 +1,6 @@
 import * as os from "os";
 import * as path from "path";
+import { parseLanguageOverrides, parseXmlPolicy, type XmlChunkPolicy } from "./xml-policy.js";
 
 // Config schema without zod dependency to avoid version conflicts with OpenCode SDK
 
@@ -102,7 +103,8 @@ export interface IndexingConfig {
    * AST-parsed languages are unchanged.
    */
   linesPerChunk: number;
-  chunking?: { csharp?: { strategy: "legacy" | "declarations"; maxBytes?: number } };
+  chunking?: { csharp?: { strategy: "legacy" | "declarations"; maxBytes?: number }; xml?: XmlChunkPolicy };
+  languageOverrides?: Record<string, "xml">;
   gitBlame: {
     enabled: boolean;
   };
@@ -286,7 +288,8 @@ export const DEFAULT_CSHARP_DECLARATION_BYTES = 4096;
 function parseChunking(raw: unknown): IndexingConfig["chunking"] {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("indexing.chunking must be an object.");
-  if (!("csharp" in raw)) return {};
+  const policy = "xml" in raw ? { xml: parseXmlPolicy(raw.xml) } : {};
+  if (!("csharp" in raw)) return policy;
   const cs = raw.csharp;
   if (!cs || typeof cs !== "object" || Array.isArray(cs) || !("strategy" in cs)
     || (cs.strategy !== "legacy" && cs.strategy !== "declarations")) {
@@ -296,7 +299,7 @@ function parseChunking(raw: unknown): IndexingConfig["chunking"] {
   if (bytes !== undefined && (typeof bytes !== "number" || !Number.isInteger(bytes) || bytes < 256 || bytes > 65536)) {
     throw new Error("indexing.chunking.csharp.maxBytes must be an integer between 256 and 65536.");
   }
-  return { csharp: { strategy: cs.strategy, ...(bytes !== undefined && { maxBytes: bytes }) } };
+  return { ...policy, csharp: { strategy: cs.strategy, ...(bytes !== undefined && { maxBytes: bytes }) } };
 }
 
 export function parseConfig(raw: unknown): ParsedCodebaseIndexConfig {
@@ -325,6 +328,7 @@ export function parseConfig(raw: unknown): ParsedCodebaseIndexConfig {
     : defaultIndexing.maxChunksPerFile;
   const indexing: IndexingConfig & { includeIgnored: string[]; includeExcluded: string[] } = {
     ...(rawIndexing.chunking !== undefined && { chunking: parseChunking(rawIndexing.chunking) }),
+    ...(rawIndexing.languageOverrides !== undefined && { languageOverrides: parseLanguageOverrides(rawIndexing.languageOverrides) }),
     mode: rawIndexing.mode === "structural" || rawIndexing.mode === "hybrid"
       ? rawIndexing.mode
       : defaultIndexing.mode,

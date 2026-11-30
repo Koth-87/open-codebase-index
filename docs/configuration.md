@@ -58,6 +58,34 @@ This changes earlier whole-section replacement behavior for the five ordinary se
 }
 ```
 
+## XML subtree chunking
+
+XML defaults to `elements`; SVG retains its existing specialized behavior. To store complete source records for selected XML boundaries, use `subtrees`:
+
+```json
+{
+  "additionalInclude": ["**/*.{csproj,fsproj,vbproj,props,targets,xaml}"],
+  "indexing": {
+    "languageOverrides": { ".csproj": "xml", ".fsproj": "xml", ".vbproj": "xml", ".props": "xml", ".targets": "xml", ".xaml": "xml" },
+    "chunking": {
+      "xml": {
+        "strategy": "subtrees",
+        "selectors": ["/Catalog/Entry", "/Project/ItemGroup/*"],
+        "identityAttributes": ["id", "Include"],
+        "identityElements": ["name"],
+        "maxBytes": 4096
+      }
+    }
+  }
+}
+```
+
+Selectors are absolute element paths, not XPath. `*` matches one level. A bare name matches that local name in any namespace; `{URI}name` selects a specific namespace and `{}name` requires no namespace. The outermost selected element owns its content: nested matches are not stored again. If any boundary matches, unmatched siblings are not emitted. A valid document with no matches uses ordinary element chunks. A configured identity attribute takes precedence over direct-child text; otherwise the local element name identifies the record. Source-qualified path, identity and split ordinals are context, not bytes inserted into the source.
+
+`maxBytes` limits UTF-8 source bytes per part (default 4,096; integer 256 to 65,536). Oversized records split preferentially at direct-child boundaries, otherwise at UTF-8-safe offsets. An individual part need not be standalone XML. File and native caps still apply; representative sampling can omit a whole record or some of its parts. Verbose diagnostics report matched boundaries, generated parts, selected and omitted units. Parsing continues through the document tail even after a cap is reached. Subtree mode rejects DOCTYPE and custom entity references, and malformed input does not fall back to text.
+
+Mapping an extension selects the parser **only for admitted files**; it does not bypass includes, excludes, Git-ignore rules or file limits. Original filenames are retained. SVG and PDF cannot be remapped. After changing or removing a strategy or suffix mapping, run a normal incremental index for each affected catalog. No force rebuild is required on a current index.
+
 ## C# declaration chunking
 
 For C# declaration boundaries, configure the parser separately from embedding enrichment:

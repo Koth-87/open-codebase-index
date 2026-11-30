@@ -7,6 +7,9 @@ use quick_xml::name::{NamespaceResolver, ResolveResult};
 use quick_xml::reader::{NsReader, Reader};
 use std::collections::HashSet;
 
+mod subtree;
+pub(crate) use subtree::{extract_subtrees, Policy};
+
 const MAX_MARKUP_DEPTH: usize = 1024;
 const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
 const MAX_ELEMENT_NAME_BYTES: usize = 256;
@@ -120,7 +123,7 @@ pub fn extract_markup_chunks(
         .unwrap_or(MAX_EXTRACTED_MARKUP_CHUNKS)
         .min(MAX_EXTRACTED_MARKUP_CHUNKS);
     let mut first_pass = ChunkCollector::prefix(limit);
-    parse_markup(content, language, &line_starts, &mut first_pass)?;
+    parse_markup(content, language, &line_starts, &mut first_pass, None)?;
     if first_pass.candidate_count <= limit {
         return Ok(first_pass.chunks);
     }
@@ -130,7 +133,7 @@ pub fn extract_markup_chunks(
 
     let selected_indices = representative_indices(first_pass.candidate_count, limit);
     let mut collector = ChunkCollector::selected(&selected_indices);
-    parse_markup(content, language, &line_starts, &mut collector)?;
+    parse_markup(content, language, &line_starts, &mut collector, None)?;
     debug_assert_eq!(collector.candidate_count, first_pass.candidate_count);
     Ok(collector.chunks)
 }
@@ -140,6 +143,7 @@ fn parse_markup(
     language: &Language,
     line_starts: &[usize],
     collector: &mut ChunkCollector<'_>,
+    mut subtree: Option<&mut subtree::Selection<'_>>,
 ) -> Result<()> {
     let is_svg = *language == Language::Svg;
     let bom_offset = usize::from(content.starts_with('\u{feff}')) * '\u{feff}'.len_utf8();
@@ -162,6 +166,15 @@ fn parse_markup(
         }
         let root_element_event =
             !root_seen && stack.is_empty() && matches!(&event, Event::Start(_) | Event::Empty(_));
+        let subtree_ns = if subtree.is_some() && matches!(event, Event::Start(_) | Event::Empty(_))
+        {
+            match &namespace {
+                ResolveResult::Bound(ns) => Some(decode_attribute_value(ns.as_ref())?),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (namespace_is_svg, namespace_is_unbound) = match namespace {
             ResolveResult::Bound(_) if !is_svg => (false, false),
             ResolveResult::Bound(namespace) => {
@@ -179,6 +192,18 @@ fn parse_markup(
             }
         };
         let event_end = source_offset(reader.buffer_position() as usize, bom_offset, content.len());
+
+        if let Some(selection) = subtree.as_deref_mut() {
+            selection.event(
+                &event,
+                &stack,
+                reader.resolver(),
+                subtree_ns.as_deref(),
+                event_start,
+                event_end,
+                collector,
+            )?;
+        }
 
         match event {
             Event::Start(start) => {
@@ -259,15 +284,17 @@ fn parse_markup(
                     active_svg_text_index.is_some(),
                     (event_start, event_end),
                 )?;
-                finish_frame(
-                    frame,
-                    event_end,
-                    line_starts,
-                    content.len(),
-                    language,
-                    is_svg,
-                    collector,
-                );
+                if subtree.is_none() {
+                    finish_frame(
+                        frame,
+                        event_end,
+                        line_starts,
+                        content.len(),
+                        language,
+                        is_svg,
+                        collector,
+                    );
+                }
             }
             Event::End(end) => {
                 declaration_allowed = false;
@@ -284,15 +311,17 @@ fn parse_markup(
                 if frame.capture_descendant_text {
                     active_svg_text_index = None;
                 }
-                finish_frame(
-                    frame,
-                    event_end,
-                    line_starts,
-                    content.len(),
-                    language,
-                    is_svg,
-                    collector,
-                );
+                if subtree.is_none() {
+                    finish_frame(
+                        frame,
+                        event_end,
+                        line_starts,
+                        content.len(),
+                        language,
+                        is_svg,
+                        collector,
+                    );
+                }
             }
             Event::Text(text) => {
                 let value = text.xml10_content();
@@ -308,7 +337,7 @@ fn parse_markup(
                     if !trim_xml_whitespace(&value).is_empty() {
                         return Err(anyhow!("Markup contains text outside the root element"));
                     }
-                } else {
+                } else if subtree.is_none() {
                     append_event_text(&mut stack, is_svg, active_svg_text_index, &value);
                 }
             }
@@ -317,12 +346,14 @@ fn parse_markup(
                 if stack.is_empty() {
                     return Err(anyhow!("Markup contains CDATA outside the root element"));
                 }
-                append_event_text(
-                    &mut stack,
-                    is_svg,
-                    active_svg_text_index,
-                    &text.xml10_content(),
-                );
+                if subtree.is_none() {
+                    append_event_text(
+                        &mut stack,
+                        is_svg,
+                        active_svg_text_index,
+                        &text.xml10_content(),
+                    );
+                }
             }
             Event::GeneralRef(reference) => {
                 declaration_allowed = false;
@@ -330,7 +361,9 @@ fn parse_markup(
                     anyhow!("Markup contains an entity reference outside the root element")
                 })?;
                 let value = resolve_reference(&reference)?;
-                append_event_text(&mut stack, is_svg, active_svg_text_index, &value);
+                if subtree.is_none() {
+                    append_event_text(&mut stack, is_svg, active_svg_text_index, &value);
+                }
             }
             Event::Decl(declaration) => {
                 if !declaration_allowed || root_seen || !stack.is_empty() {

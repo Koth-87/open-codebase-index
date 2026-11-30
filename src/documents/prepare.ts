@@ -13,6 +13,7 @@ export interface PreparedDocument extends ParsedFile {
 }
 
 export interface DocumentInput {
+  language?: "xml";
   path: string;
   bytes: Uint8Array;
 }
@@ -65,13 +66,15 @@ export async function prepareDocuments(
   maxMarkupChunks?: number,
   includeModuleSyntax?: boolean,
   csharpMaxBytes?: number,
+  xmlSubtree?: Parameters<typeof parseFiles>[6],
 ): Promise<PreparedDocument[]> {
   throwIfOperationAborted(signal);
   const sourceFiles = files.filter((file) => !isPdf(file.path));
   const sourceDocuments = parseFiles(sourceFiles.map((file) => ({
     path: file.path,
+    language: file.language,
     content: Buffer.from(file.bytes).toString("utf-8"),
-  })), linesPerChunk, maxMarkupChunks, false, includeModuleSyntax, csharpMaxBytes).map((parsed) => ({ ...parsed, kind: "source" as const }));
+  })), linesPerChunk, maxMarkupChunks, false, includeModuleSyntax, csharpMaxBytes, xmlSubtree).map((parsed) => ({ ...parsed, kind: "source" as const }));
   throwIfOperationAborted(signal);
   const pdfDocuments = await Promise.all(
     files.filter((file) => isPdf(file.path)).map((file) =>

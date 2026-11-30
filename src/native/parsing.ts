@@ -18,13 +18,15 @@ export function parseFiles(
   includeTestSyntax?: boolean,
   includeModuleSyntax?: boolean,
   csharpMaxBytes?: number,
+  xmlSubtree?: { paths: string[]; maxBytes?: number; identityAttributes?: string[]; identityChildren?: string[] },
 ): ParsedFile[] {
-  const result = native.parseFiles(files, linesPerChunk, maxMarkupChunks, includeTestSyntax, includeModuleSyntax, csharpMaxBytes);
+  const result = native.parseFiles(files, linesPerChunk, maxMarkupChunks, includeTestSyntax, includeModuleSyntax, csharpMaxBytes, xmlSubtree);
   return result.map((f: any) => ({
     path: f.path,
     chunks: f.chunks.map(mapChunk),
     symbols: (f.symbols ?? []).map(mapParsedSymbol),
     hash: f.hash,
+    ...(f.xmlSubtree && { xmlSubtree: f.xmlSubtree }),
     parseFailed: f.parseFailed ?? f.parse_failed ?? false,
     ...(f.testSyntax ? { testSyntax: f.testSyntax } : {}),
     ...(f.moduleSyntax ? { moduleSyntax: f.moduleSyntax } : {}),

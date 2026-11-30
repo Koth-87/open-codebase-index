@@ -10,6 +10,7 @@ function emptyPreparation() {
   return { ...emptySummary(), readFailures: 0, parseFailures: 0, zeroParserOutputFiles: 0,
     zeroPreparedFiles: 0, parserOutputChunks: 0, markupFilesWithNativeCap: 0, textFallbackFiles: 0,
     csharpDeclarationFiles: 0, csharpOutputUnits: 0, csharpSelectedUnits: 0, csharpSplitDeclarations: 0, csharpSplitUnits: 0,
+    xmlMatchedBoundaries: 0, xmlSplitUnits: 0, xmlSelectedUnits: 0, xmlOmittedUnits: 0,
     fallbackInputChunks: 0, fallbackOutputChunks: 0, semanticFilteredChunks: 0, sampledOutChunks: 0, duplicateChunks: 0 };
 }
 

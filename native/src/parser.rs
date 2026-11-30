@@ -99,7 +99,17 @@ pub fn parse_files_parallel(
     include_test_syntax: bool,
     include_module_syntax: bool,
     csharp_max_bytes: Option<usize>,
+    xml_subtree: Option<crate::XmlSubtreePolicy>,
 ) -> Result<Vec<ParsedFile>> {
+    let policy = xml_subtree
+        .map(crate::markup::Policy::compile)
+        .transpose()?;
+    if files
+        .iter()
+        .any(|file| file.language.as_deref().is_some_and(|s| s != "xml"))
+    {
+        return Err(anyhow!("Unsupported file language override"));
+    }
     let results: Vec<ParsedFile> = files
         .par_iter()
         .filter_map(|file| {
@@ -119,18 +129,35 @@ pub fn parse_files_parallel(
             );
             let mut module_syntax = (javascript && (include_test_syntax || include_module_syntax))
                 .then(ModuleSyntaxData::default);
-            let parsed = parse_file_with_symbols_internal(
-                &file.path,
-                &file.content,
-                lines_per_chunk,
-                max_markup_chunks,
-                test_syntax.as_mut(),
-                module_syntax.as_mut(),
-                csharp_max_bytes,
-            );
+            let mut xml_subtree = None;
+            let xml =
+                language != Language::Svg && (file.language.is_some() || language == Language::Xml);
+            let parsed = if xml {
+                if let Some(policy) = policy.as_ref() {
+                    crate::markup::extract_subtrees(&file.content, policy, max_markup_chunks).map(
+                        |(chunks, metrics)| {
+                            xml_subtree = Some(metrics);
+                            (chunks, Vec::new())
+                        },
+                    )
+                } else {
+                    extract_markup_chunks(&file.content, &Language::Xml, max_markup_chunks)
+                        .map(|chunks| (chunks, Vec::new()))
+                }
+            } else {
+                parse_file_with_symbols_internal(
+                    &file.path,
+                    &file.content,
+                    lines_per_chunk,
+                    max_markup_chunks,
+                    test_syntax.as_mut(),
+                    module_syntax.as_mut(),
+                    csharp_max_bytes,
+                )
+            };
             let (chunks, symbols, parse_failed) = match parsed {
                 Ok((chunks, symbols)) => (chunks, symbols, false),
-                Err(error) if is_markup_file_path(&file.path) => {
+                Err(error) if xml || language == Language::Svg => {
                     eprintln!("Failed to parse {}: {error:#}", file.path);
                     (Vec::new(), Vec::new(), true)
                 }
@@ -138,6 +165,7 @@ pub fn parse_files_parallel(
             };
             let hash = crate::hasher::xxhash_content(&file.content);
             Some(ParsedFile {
+                xml_subtree,
                 path: file.path.clone(),
                 chunks,
                 symbols,
@@ -321,17 +349,6 @@ fn extract_test_syntax(tree: &Tree, content: &str) -> TestSyntaxData {
             }
         }
     }
-}
-
-fn is_markup_file_path(file_path: &str) -> bool {
-    let extension = Path::new(file_path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("");
-    matches!(
-        Language::from_extension(extension),
-        Language::Xml | Language::Svg
-    )
 }
 
 fn extract_symbols(tree: &Tree, source: &str, language: &Language) -> Vec<ParsedSymbol> {

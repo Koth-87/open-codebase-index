@@ -1383,6 +1383,10 @@ export class Indexer {
   private localModuleResolutionConfigHash: string | null = null;
   private scipTypeScriptState: PreparedScipEnrichment | null = null;
   private structuralKeywordRebuildRequired = false;
+  private readonly xmlSuffixes: string[];
+  private readonly xmlSubtree: Parameters<typeof parseFiles>[6];
+  private readonly xmlPolicy: string;
+  private readonly xmlPolicyKey: string;
 
   constructor(
     projectRoot: string,
@@ -1404,6 +1408,13 @@ export class Indexer {
     this.fileBatchLimits = runtimeOptions.fileBatchLimits;
     this.checkpointIntervalChunks = runtimeOptions.checkpointIntervalChunks;
     this.config = config;
+    this.xmlSuffixes = Object.keys(config.indexing.languageOverrides ?? {}).sort();
+    const xml = config.indexing.chunking?.xml;
+    this.xmlSubtree = xml?.strategy === "subtrees" ? { paths: xml.selectors!, maxBytes: xml.maxBytes,
+      identityAttributes: xml.identityAttributes, identityChildren: xml.identityElements } : undefined;
+    const structuralCap = config.indexing.mode === "structural" ? `:cap:${config.indexing.maxChunksPerFile}` : "";
+    this.xmlPolicyKey = this.xmlSubtree ? `xml-subtrees-v1:${hashContent(JSON.stringify(this.xmlSubtree))}${structuralCap}` : structuralCap;
+    this.xmlPolicy = this.xmlSuffixes.length || this.xmlSubtree ? JSON.stringify([this.xmlPolicyKey, this.xmlSuffixes]) : "";
     this.host = host;
     if (isGitRepo(this.materializedProjectRoot)) {
       this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
@@ -1851,6 +1862,8 @@ export class Indexer {
   private deleteBranchCommitMetadata(database: Database, branchKeys: readonly string[]): void {
     for (const branchKey of new Set(branchKeys)) {
       database.deleteMetadata(this.getBranchCommitMetadataKeyForCatalogKey(branchKey));
+      database.deleteMetadata(`index.kbFileProofs.${branchMigrationMetadataSuffix(branchKey)}`);
+      database.deleteMetadata(`index.xmlPolicy.${branchMigrationMetadataSuffix(branchKey)}`);
     }
   }
 
@@ -1977,7 +1990,23 @@ export class Indexer {
 
   private selectedFileProof(file: string, hash: string, selection: string): string {
     const base = selection ? `${hash}:${selection}` : hash;
+    if (this.xmlLanguageOverride(file)) return `${base}:mapped-xml-v1:${this.xmlPolicyKey}`;
+    if (this.xmlSubtree && file.toLowerCase().endsWith(".xml")) return `${base}:${this.xmlPolicyKey}`;
     return this.csharpPolicy && path.extname(file).toLowerCase() === ".cs" ? `${base}:${this.csharpPolicy}` : base;
+  }
+
+  private xmlLanguageOverride(file: string): "xml" | undefined {
+    const lower = file.toLowerCase();
+    return this.xmlSuffixes.some(suffix => lower.endsWith(suffix)) ? "xml" : undefined;
+  }
+
+  private isMarkup(file: string): boolean {
+    return isMarkupFilePath(file) || !!this.xmlLanguageOverride(file);
+  }
+
+  private catalogKbProofs(database: Database): Map<string, string> {
+    const stored = database.getMetadata(this.getBranchMigrationMetadataKey("index.kbFileProofs"));
+    return new Map(stored ? JSON.parse(stored) : []);
   }
 
   private fileSelectionProof(contract: string, catalogIdentity = this.getBranchCatalogIdentity()): string {
@@ -2043,6 +2072,7 @@ export class Indexer {
     catalogIdentity = this.getBranchCatalogIdentity(),
   ): boolean {
     if ((database.getMetadata(this.getBranchMigrationMetadataKey("index.csharpPolicy", catalogIdentity)) ?? "") !== this.csharpPolicy) return false;
+    if ((database.getMetadata(this.getBranchMigrationMetadataKey("index.xmlPolicy", catalogIdentity)) ?? "") !== this.xmlPolicy) return false;
     if (this.configuredProviderInfo && this.config.indexing.mode !== "structural"
       && database.getMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection", catalogIdentity))
         !== this.fileSelectionProof(embeddingContract(this.configuredProviderInfo, this.config.embeddingFallback), catalogIdentity)) return false;
@@ -3465,17 +3495,17 @@ export class Indexer {
     contextLines: number,
     markupContentCache: MarkupChunkContentCache,
   ): Promise<{ content: string; startLine: number; endLine: number }> {
-    const isMarkup = isMarkupFilePath(filePath);
+    const isMarkup = this.isMarkup(filePath) || metadata.language === "xml";
     const declarationSource = this.csharpMaxBytes !== undefined && path.extname(filePath).toLowerCase() === ".cs";
     if (isMarkup || declarationSource) {
       let pending = markupContentCache.get(filePath);
       if (!pending) {
         pending = fsPromises.readFile(filePath, "utf-8").then((content) => {
           const [parsed] = parseFiles(
-            [{ path: filePath, content }],
+            [{ path: filePath, content, language: this.xmlLanguageOverride(filePath) }],
             this.config.indexing.linesPerChunk,
             this.config.indexing.maxChunksPerFile,
-            false, false, this.csharpMaxBytes,
+            false, false, this.csharpMaxBytes, this.xmlSubtree,
           );
           if (!parsed || parsed.parseFailed) {
             if (!isMarkup) return new Map<string, string>();
@@ -4826,8 +4856,8 @@ export class Indexer {
     const readable = loaded.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     const sources = readable.filter(({ descriptor }) => path.extname(descriptor.storedPath).toLowerCase() !== ".pdf");
     const preparedSources = await prepareDocuments(
-      sources.map(({ descriptor, bytes }) => ({ path: descriptor.storedPath, bytes })),
-      linesPerChunk, signal, maxChunksPerFile, true, this.csharpMaxBytes,
+      sources.map(({ descriptor, bytes }) => ({ path: descriptor.storedPath, bytes, language: this.xmlLanguageOverride(descriptor.storedPath) })),
+      linesPerChunk, signal, maxChunksPerFile, true, this.csharpMaxBytes, this.xmlSubtree,
     );
     const byPath = new Map(preparedSources.map((prepared) => [prepared.path, prepared]));
     const entries = await Promise.all(readable.map(async ({ descriptor, bytes }) => {
@@ -4860,10 +4890,10 @@ export class Indexer {
       counts.parserOutputChunks += chunks.length;
       if (parsed.parseFailed) counts.parseFailures++;
       if (!chunks.length) counts.zeroParserOutputFiles++;
-      if (isMarkupFilePath(parsed.path)) counts.markupFilesWithNativeCap++;
+      if (this.isMarkup(parsed.path)) counts.markupFilesWithNativeCap++;
     }
     const declarations = chunks.some((chunk) => chunk.signature);
-    if (parsed.kind === "source" && fallbackToTextOnMaxChunks && !declarations && !isMarkupFilePath(parsed.path) && chunks.length > maxChunksPerFile) {
+    if (parsed.kind === "source" && fallbackToTextOnMaxChunks && !declarations && !this.isMarkup(parsed.path) && chunks.length > maxChunksPerFile) {
       chunks = parseFileAsText(parsed.path, sourceContent, linesPerChunk);
       if (counts) {
         counts.textFallbackFiles++;
@@ -4891,6 +4921,12 @@ export class Indexer {
     })));
     const isStructural = this.config.indexing.mode === "structural";
     const summaries = diagnostics && documentSummaries(diagnostics, parsed.path, chunks[0]?.language, sourceRoot);
+    if (counts && parsed.xmlSubtree?.matched) {
+      counts.xmlMatchedBoundaries += parsed.xmlSubtree.matched;
+      counts.xmlSplitUnits += parsed.xmlSubtree.split;
+      counts.xmlSelectedUnits += winners.length;
+      counts.xmlOmittedUnits += parsed.xmlSubtree.generated - winners.length;
+    }
     if (counts && summaries) {
       counts.duplicateChunks += selected.length - winners.length;
       if (!winners.length) counts.zeroPreparedFiles++;
@@ -4902,7 +4938,8 @@ export class Indexer {
         text, tokenCount: estimateTokens(text),
       }));
       const contentHash = isStructural ? sourceHash : embeddingKey(sourceHash, contract, texts);
-      const id = isStructural ? sourceId : `${sourceId}_${contentHash.slice(-16)}`;
+      // Two catalogs can assign different identities to the same exact source slice.
+      const id = isStructural ? (parsed.xmlSubtree?.matched ? `${sourceId}_${hashContent(chunk.name ?? "")}` : sourceId) : `${sourceId}_${contentHash.slice(-16)}`;
       if (summaries) {
         const tokens = texts.reduce((sum, part) => sum + part.tokenCount, 0);
         for (const summary of summaries) {
@@ -5038,6 +5075,9 @@ export class Indexer {
     const selection = isStructural ? "" : this.fileSelectionProof(contract);
     const policyKey = this.getBranchMigrationMetadataKey("index.csharpPolicy");
     const policyChanged = (database.getMetadata(policyKey) ?? "") !== this.csharpPolicy;
+    const xmlKey = this.getBranchMigrationMetadataKey("index.xmlPolicy");
+    const previousXmlPolicy = database.getMetadata(xmlKey) ?? "";
+    const xmlChanged = previousXmlPolicy !== this.xmlPolicy;
     throwIfOperationAborted(signal);
     const materializedCommit = isGitRepo(this.materializedProjectRoot)
       ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
@@ -5050,6 +5090,7 @@ export class Indexer {
     const indexedCommit = this.expectedCommitOverride ?? materializedCommit;
     const scopedRoots = this.config.scope === "global" ? this.getScopedRoots() : null;
     const branchCatalogKey = this.getBranchCatalogKey();
+    const kbProofs = scopedRoots && this.catalogKbProofs(database);
     const callGraphStorageKey = this.getCallGraphStorageMetadataKey();
     const needsCallGraphStorageMigration = database.getMetadata(callGraphStorageKey) !== CALL_GRAPH_STORAGE_VERSION;
     const javaScriptGraphDependencyKey = javaScriptGraphDependencyMetadataKey(branchCatalogKey);
@@ -5193,6 +5234,13 @@ export class Indexer {
     const allFileDescriptors = new Map<string, ChangedFileDescriptor>();
     const unchangedFilePaths = new Set<string>();
     const currentFileHashes = new Map<string, string>();
+    const saveFilePolicies = () => {
+      if (xmlChanged) database.setMetadata(xmlKey, this.xmlPolicy);
+      if (kbProofs) {
+        const proofs = [...currentFileHashes].filter(([file]) => !this.isFileInProjectRoot(file));
+        if (proofs.length || kbProofs.size) database.setMetadata(this.getBranchMigrationMetadataKey("index.kbFileProofs"), JSON.stringify(proofs));
+      }
+    };
     const currentStoredFilePaths = new Set(files.map((file) => this.toStoredFilePath(file.path)));
     // The failure journal and file cache are checkpointed separately. Even a
     // current cache entry cannot vouch for a queued prompt from another run.
@@ -5271,7 +5319,8 @@ export class Indexer {
       };
       allFileDescriptors.set(storedPath, descriptor);
 
-      const cachedHashMatches = this.fileHashCache.get(storedPath) === fileProof
+      const fileCache = kbProofs && !this.isFileInProjectRoot(storedPath) ? kbProofs : this.fileHashCache;
+      const cachedHashMatches = previousXmlPolicy !== "pending" && fileCache.get(storedPath) === fileProof
         && !(policyChanged && path.extname(storedPath).toLowerCase() === ".cs");
       if (!cachedHashMatches) graphRefresh.recordSourceChange(storedPath);
       const needsCallGraphRefresh = cachedHashMatches && graphRefresh.cachedSourceNeedsRefresh(storedPath, hasPhpOrCFamilyChunks);
@@ -5367,7 +5416,6 @@ export class Indexer {
       }
       if (
         restrictExistingChunksToBranch &&
-        (this.isFileInProjectRoot(metadata.filePath) || path.extname(metadata.filePath).toLowerCase() === ".cs") &&
         !previousBranchChunkIdSet.has(key)
       ) {
         continue;
@@ -5439,12 +5487,13 @@ export class Indexer {
         }
 
         const parsed = parseFiles(
-          [{ path: descriptor.storedPath, content }],
+          [{ path: descriptor.storedPath, content, language: this.xmlLanguageOverride(descriptor.storedPath) }],
           this.config.indexing.linesPerChunk,
           this.config.indexing.maxChunksPerFile,
           false,
           true,
           this.csharpMaxBytes,
+          this.xmlSubtree,
         )[0];
         return {
           content,
@@ -5468,6 +5517,10 @@ export class Indexer {
     try {
       database.beginWriteTransaction();
       writeTransactionActive = true;
+
+      // A checkpoint can publish partial memberships before the final catalog replace.
+      // Neither the old nor the new XML policy is ready until that replace commits.
+      if (xmlChanged) database.setMetadata(xmlKey, "pending");
 
       const blameChunkDataBatch: ChunkData[] = [];
       if (gitBlameEnabled) {
@@ -5571,7 +5624,7 @@ export class Indexer {
 
           if (
             parsed.parseFailed === true
-            || (parsed.chunks.length === 0 && !isMarkupFilePath(parsed.path))
+            || (parsed.chunks.length === 0 && !this.isMarkup(parsed.path))
           ) {
             stats.parseFailures.push(path.isAbsolute(parsed.path)
               ? path.relative(this.projectRoot, parsed.path)
@@ -6027,6 +6080,7 @@ export class Indexer {
         saveBranchMigrationVersions(database, migrationSuffix);
         if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
         if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
+        saveFilePolicies();
         this.saveBranchCommit(database, indexedCommit);
         if (isStructural) this.saveStructuralIndexMetadata();
         else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
@@ -6079,6 +6133,7 @@ export class Indexer {
 
       if (!isStructural) requireLoadedCapability(store, "vector store").save();
       if (!isStructural) this.saveInvertedIndex(invertedIndex);
+      saveFilePolicies();
       if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
       throwIfOperationAborted(signal);
       database.commitWriteTransaction();
@@ -6739,7 +6794,7 @@ export class Indexer {
             contextStartLine = snippet.startLine;
             contextEndLine = snippet.endLine;
           } catch {
-            content = isMarkupFilePath(resolvedFilePath)
+            content = this.isMarkup(resolvedFilePath) || r.metadata.language === "xml"
               ? "[Markup content unavailable; reindex the file]"
               : "[File not accessible]";
           }
@@ -6962,7 +7017,7 @@ export class Indexer {
 
     const scopedRoots = this.config.scope === "global" ? this.getScopedRoots() : null;
     const cachedFileHashes = scopedRoots
-      ? new Map(Array.from(this.fileHashCache).filter(([filePath]) => this.isFileInCurrentScope(filePath, scopedRoots)))
+      ? new Map([...Array.from(this.fileHashCache).filter(([filePath]) => this.isFileInProjectRoot(filePath)), ...this.catalogKbProofs(database)])
       : this.fileHashCache;
     const selection = this.config.indexing.mode === "structural" ? "" : this.fileSelectionProof(
       embeddingContract(requireLoadedCapability(this.configuredProviderInfo, "embedding provider configuration"), this.config.embeddingFallback),
@@ -7715,7 +7770,7 @@ export class Indexer {
             );
             content = snippet.content;
           } catch {
-            content = isMarkupFilePath(resolvedFilePath)
+            content = this.isMarkup(resolvedFilePath) || r.metadata.language === "xml"
               ? "[Markup content unavailable; reindex the file]"
               : "[File not accessible]";
           }

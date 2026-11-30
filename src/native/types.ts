@@ -1,4 +1,5 @@
 export interface FileInput {
+  language?: "xml";
   path: string;
   content: string;
 }
@@ -44,6 +45,7 @@ export type ChunkType =
   | "other";
 
 export interface ParsedFile {
+  xmlSubtree?: { matched: number; generated: number; sampled: number; split: number };
   path: string;
   chunks: CodeChunk[];
   symbols: ParsedSymbol[];

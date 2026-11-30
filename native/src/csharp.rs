@@ -29,6 +29,7 @@ mod tests {
         parse_files_parallel(
             vec![FileInput {
                 path: "types.cs".into(),
+                language: None,
                 content: source.into(),
             }],
             30,
@@ -36,6 +37,7 @@ mod tests {
             false,
             false,
             limit,
+            None,
         )
         .unwrap()
         .remove(0)

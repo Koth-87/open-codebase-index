@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, promises as fsPromises } from "
 import * as path from "path";
 
 import { isDefaultExcludePatterns } from "../config/exclusions.js";
+import { matchesAnyGlob } from "./file-glob.js";
 import { BUILD_DIRECTORY_PATTERNS, hasFilteredPathSegment, isBuildPathSegment, isHiddenPathSegment, isRestrictedDirectory } from "./paths.js";
 import {
   isOperationInterruption,
@@ -86,20 +87,8 @@ function toPosixRelativePath(relativePath: string): string {
   return relativePath.split(path.sep).join("/");
 }
 
-function matchesAnyGlob(filePath: string, patterns: string[]): boolean {
-  const normalized = toPosixRelativePath(filePath);
-  return patterns.some((pattern) => matchGlob(normalized, pattern));
-}
-
 export function matchesIncludeIgnored(relativePath: string, includeIgnored: string[]): boolean {
-  const normalized = toPosixRelativePath(relativePath);
-  return includeIgnored.some((pattern) => matchGlob(normalized, pattern.replace(/^\.\//, "")));
-}
-
-function trimTrailingSlashes(value: string): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
-  return value.slice(0, end);
+  return matchesAnyGlob(relativePath, includeIgnored);
 }
 
 export function canContainIncludeIgnored(relativePath: string, includeIgnored: string[]): boolean {
@@ -107,25 +96,7 @@ export function canContainIncludeIgnored(relativePath: string, includeIgnored: s
 }
 
 function canContainPattern(relativePath: string, patterns: readonly string[]): boolean {
-  const normalizedDirectory = trimTrailingSlashes(toPosixRelativePath(relativePath));
-  if (!normalizedDirectory) return patterns.length > 0;
-  if (patterns.some((pattern) => matchGlob(normalizedDirectory, pattern.replace(/^\.\//, "")))) return true;
-
-  const probe = `${normalizedDirectory}/__include_ignored_probe__`;
-  return patterns.some((pattern) => {
-    const normalizedPattern = toPosixRelativePath(pattern).replace(/^\.\//, "");
-    const wildcardIndex = normalizedPattern.search(/[?*{]/);
-    // Text before a wildcard in the same component is not a literal directory prefix.
-    const literalPrefixEnd = wildcardIndex === -1
-      ? normalizedPattern.length
-      : normalizedPattern.lastIndexOf("/", wildcardIndex) + 1;
-    const literalPrefix = trimTrailingSlashes(normalizedPattern.slice(0, literalPrefixEnd));
-    return !literalPrefix
-      || literalPrefix === normalizedDirectory
-      || literalPrefix.startsWith(`${normalizedDirectory}/`)
-      || normalizedDirectory.startsWith(`${literalPrefix}/`)
-      || matchGlob(probe, normalizedPattern);
-  });
+  return matchesAnyGlob(relativePath, patterns, "descendant");
 }
 
 export function isAlwaysFilteredPath(relativePath: string): boolean {
@@ -159,29 +130,9 @@ export function isExcludedByPatterns(
   excludePatterns: string[],
   options: PathFilterOptions = {},
 ): boolean {
-  if (!matchesAnyGlob(relativePath, excludePatterns)) return false;
+  if (!matchesAnyGlob(relativePath, excludePatterns, "file-or-ancestor")) return false;
   return !(isDefaultExcludePatterns(excludePatterns)
     && matchesAnyGlob(relativePath, options.includeExcluded ?? []));
-}
-
-function isExcludedDirectory(relativePath: string, excludePatterns: string[]): boolean {
-  const normalized = toPosixRelativePath(relativePath);
-  if (matchesAnyGlob(normalized, excludePatterns)) {
-    return true;
-  }
-
-  for (const pattern of excludePatterns) {
-    const posixPattern = toPosixRelativePath(pattern).replace(/\/+$/, "");
-    if (!posixPattern.endsWith("/**")) {
-      continue;
-    }
-    const directoryPattern = posixPattern.slice(0, -3);
-    if (directoryPattern && matchesAnyGlob(normalized, [directoryPattern])) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 function canonicalPath(value: string): string {
@@ -279,7 +230,7 @@ export function shouldTraverseDirectory(
   const purpose = options.purpose ?? "watch";
   const canContainSelected = canContainAutomaticSelection(relativePath, options);
   const defaultExcludes = isDefaultExcludePatterns(excludePatterns);
-  if (isExcludedDirectory(relativePath, excludePatterns)
+  if (matchesAnyGlob(relativePath, excludePatterns, "directory-or-ancestor")
     && !(defaultExcludes && canContainSelected)) {
     return false;
   }
@@ -290,14 +241,15 @@ export function shouldTraverseDirectory(
     : isAlwaysFilteredPath(relativePath);
   if (automaticallyFiltered && !canContainSelected) return false;
 
-  const gitIgnored = gitIgnoreFilter.ignores(relativePath);
+  const directoryKey = `${relativePath}/`;
+  const gitIgnored = gitIgnoreFilter.ignores(directoryKey);
   const canContainGitSelection = canContainIncludeIgnored(relativePath, includeIgnored);
   if (gitIgnored && !canContainGitSelection) return false;
   const traversableGitIgnoredDirectory = !isAlwaysFilteredPath(relativePath)
     && !isRestrictedDirectory(relativePath, "/")
     && gitIgnored
     && canContainGitSelection;
-  if (ignoreFilter.ignores(relativePath)
+  if (ignoreFilter.ignores(directoryKey)
     && !canContainSelected
     && !traversableGitIgnoredDirectory) {
     return false;
@@ -342,24 +294,6 @@ export function shouldIncludeFile(
   }
 
   return matchesAnyGlob(relativePath, includePatterns);
-}
-
-function matchGlob(filePath: string, pattern: string): boolean {
-  const escapedPattern = pattern.replace(/[.+^$()|[\]\\]/g, "\\$&");
-
-  const regexPattern = escapedPattern
-    // A whole **/ directory segment also matches zero directories, anywhere.
-    .replace(/(^|\/)\*\*(?=\/)/g, "$1<<<DIRECTORIES>>>")
-    .replace(/<<<DIRECTORIES>>>\//g, "<<<OPTIONAL_DIRECTORIES>>>")
-    .replace(/\*\*/g, "<<<DOUBLESTAR>>>")
-    .replace(/\*/g, "[^/]*")
-    .replace(/<<<DOUBLESTAR>>>/g, ".*")
-    .replace(/\?/g, ".")
-    .replace(/\{([^}]+)\}/g, (_, p1) => `(${p1.split(",").join("|")})`)
-    .replace(/<<<OPTIONAL_DIRECTORIES>>>/g, "(?:[^/]+/)*");
-
-  const regex = new RegExp(`^${regexPattern}$`);
-  return regex.test(filePath);
 }
 
 export interface WalkOptions extends PathFilterOptions {
@@ -415,14 +349,15 @@ export async function* walkDirectory(
           continue;
         }
 
-        const gitIgnored = gitIgnoreFilter.ignores(relativePath);
+        const directoryKey = `${relativePath}/`;
+        const gitIgnored = gitIgnoreFilter.ignores(directoryKey);
         const canContainGitSelection = canContainIncludeIgnored(relativePath, includeIgnored);
         const automaticBypass = canContainSelected && (!gitIgnored || canContainGitSelection);
         const legacyGitTraversal = !isAlwaysFilteredPath(relativePath)
           && !isRestrictedDirectory(relativePath, "/")
           && gitIgnored
           && canContainGitSelection;
-        if (ignoreFilter.ignores(relativePath) && !automaticBypass && !legacyGitTraversal) {
+        if (ignoreFilter.ignores(directoryKey) && !automaticBypass && !legacyGitTraversal) {
           continue;
         }
 

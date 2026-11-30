@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Configured file globs now support character classes, ranges and negation, component-local `?`, and portable escaping. Discovery and directory pruning use the same dialect. Escape literal brackets in existing patterns and write `/` as the path separator, including on Windows.
+
 ### Added
 
 - `embedding.enrichment.purposeHints` can disable speculative categories in document embeddings while retaining signatures and source context. The default preserves existing prompts. A normal incremental index applies a change, reusing vectors for unchanged inputs.

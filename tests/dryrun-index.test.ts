@@ -197,6 +197,39 @@ describe("indexer dryRunCost", () => {
     }
   });
 
+  it("excludes historical version ranges relative to each primary and KB root", async () => {
+    const root = path.join(tempDir, "project");
+    const kb = path.join(tempDir, "versions-kb");
+    const keep = [
+      [root, "current.ts"], [root, "v1.5/keep.ts"], [root, "nested/v1.40/keep.ts"],
+      [kb, "v1.5/keep.ts"], [kb, "nested/v1.[0-4]/literal.ts"],
+    ];
+    const omit = [
+      [root, "v1.0/old.ts"], [root, "nested/v1.4/old.ts"], [kb, "v1.4/old.ts"],
+      [kb, "nested/v1.2/old.ts"], [kb, "v1.5/no.txt"],
+    ];
+    for (const [i, [dir, name]] of [...keep, ...omit].entries()) {
+      const file = path.join(dir, name);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      // Distinct file sizes expose a swapped path even in the byte-only estimate.
+      fs.writeFileSync(file, `export function version${i}() { return ${i}; }\n${" ".repeat(2 ** i)}`);
+    }
+    const indexer = createIndexer(root, { knowledgeBases: [kb], include: ["**/*.ts"], exclude: ["**/v1.[0-4]/**"] });
+    const estimate = await indexer.estimateCost();
+    expect(estimate.filesCount).toBe(keep.length);
+    expect(estimate.totalSizeBytes).toBe(keep.reduce((sum, [dir, name]) => sum + fs.statSync(path.join(dir, name)).size, 0));
+    const dry = await indexer.dryRunCost();
+    expect(dry.filesCount).toBe(keep.length);
+    expect(embeddingCalls).toEqual([]);
+    const writer = await indexer.index();
+    expect(writer.totalFiles).toBe(keep.length);
+    expect(writer.indexedChunks).toBe(dry.chunksCount);
+    expect(writer.tokensUsed).toBe(dry.tokensToEmbed);
+    const db = indexer["database"]!;
+    const indexedPaths = db.getBranchChunkIds(indexer.getCurrentBranch()).map(id => db.getChunk(id)?.filePath);
+    expect(indexedPaths.sort()).toEqual(keep.map(([dir, name]) => dir === root ? name : path.join(kb, name)).sort());
+  });
+
   it("counts each admitted file once across overlapping and external KB roots, including files with no chunks", async () => {
     const root = path.join(tempDir, "project");
     const overlap = path.join(root, "docs");

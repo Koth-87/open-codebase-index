@@ -338,7 +338,7 @@ export function parseConfig(raw: unknown): ParsedCodebaseIndexConfig {
       : defaultIndexing.includeIgnored ?? [],
     includeExcluded: isStringArray(rawIndexing.includeExcluded)
       ? rawIndexing.includeExcluded
-        .map((value) => value.trim().replace(/\\/g, "/").replace(/^\.\/+/, ""))
+        .map((value) => value.trim().replace(/^\.\//, ""))
         .filter((value) => value.length > 0)
       : defaultIndexing.includeExcluded ?? [],
     fallbackToTextOnMaxChunks: typeof rawIndexing.fallbackToTextOnMaxChunks === "boolean" ? rawIndexing.fallbackToTextOnMaxChunks : defaultIndexing.fallbackToTextOnMaxChunks,

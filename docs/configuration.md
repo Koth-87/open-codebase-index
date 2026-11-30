@@ -432,6 +432,22 @@ The MCP server writes redacted per-process runtime state below `<indexRoot>/mcp-
 
 ## Include and exclude patterns
 
+Configured globs match the entire path relative to the current scan root (project or knowledge base), **case-sensitively**, even on Windows. Write `/` between components on every platform. Native candidate paths are normalized before matching; `\` in a pattern quotes the next character instead of separating directories. An optional initial `./` is accepted. Write `file?.cs` for a file at the root and `**/file?.cs` to match at any depth. Do not start a pattern with a drive letter or `/`. Wildcards can match a leading dot; ignore rules and protected paths still apply.
+
+| Pattern | Meaning |
+|---|---|
+| `**/*.cs` | Any `.cs` file, including at the root. A whole `**` component can span zero or more directory levels. |
+| `**/bin/**` | Contents of any `bin` directory. The directory can be pruned; a regular file named `bin` is not its own descendant. |
+| `file?.cs` | `?` consumes exactly one Unicode code point within a component. `*` consumes zero or more; neither crosses `/`. |
+| `**/test[123].ts` | One member of a character class: `test1.ts`, `test2.ts`, or `test3.ts`. |
+| `**/v1.[0-4]/**` | Contents of `v1.0` through `v1.4`, not `v1.5` or `v1.10`. Ranges use code-point order. |
+| `**/v1.[!5]/**` | One character other than `5` (not necessarily a digit). `!` negates a class only in its first position. |
+| `**/*.{cs,xml,csproj}` | Simple comma-separated alternatives within a component. No nested braces, path alternatives, or numeric brace sequences. |
+
+To match literal brackets in `a[1].ts`, use `a[[]1[]].ts` or the JSON string `"a\\[1\\].ts"`. An unmatched opening bracket is literal; a reversed range does not match any member of that range. Unpaired braces and braces without alternatives are literal delimiters. This is not a shell: no extglob operators, whole-pattern `!` negation, tilde or environment expansion. Patterns over 4,096 UTF-16 code units are rejected at matching time. `.gitignore` uses its own Git syntax, not this dialect.
+
+**Upgrading existing patterns:** square brackets that previously matched literally now introduce a class. Escape literal brackets, use `/` rather than Windows backslashes in configured patterns (including `includeExcluded`), and use a whole `**` component where a wildcard must cross directories. Check coverage with a dry run before refreshing an existing catalog; newly effective exclusions can remove files from that catalog.
+
 ```json
 {
   "include": ["**/*.ts", "**/*.tsx"],

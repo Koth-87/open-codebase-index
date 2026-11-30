@@ -7,6 +7,7 @@ import {
   createGitIgnoreFilter,
   createIgnoreFilter,
   hasProjectMarker,
+  matchesIncludeIgnored,
   shouldIncludeFile,
   shouldTraverseDirectory,
 } from "../src/utils/files.js";
@@ -22,6 +23,63 @@ describe("files utilities", () => {
 
   afterEach(() => {
     fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  describe("portable configured globs", () => {
+    it.each([
+      ["**/*.cs", ["root.cs", "two/levels/deep.cs"], ["root.CS", "foo.cs/child"]],
+      ["**/bin/**", ["bin/file", "a/bin/deep/file"], ["a/binary/file", "Bin/file"]],
+      ["**/v1.[0-4]/**", ["v1.0/x", "a/v1.4/x"], ["v1.5/x", "v1.10/x", "v1.[0-4]/x"]],
+      ["**/v1.[!5]/**", ["v1.4/x", "sub/v1.a/x"], ["v1.5/x", "v1.55/x", "v1./x"]],
+      ["file?.cs", ["file1.cs"], ["file.cs", "file10.cs", "src/file1.cs", "file/.cs"]],
+      ["**/test[123].ts", ["test2.ts", "src/test3.ts"], ["test0.ts", "test12.ts"]],
+      ["**/*.{cs,xml,csproj}", ["x.cs", "dir/x.xml", "x.csproj"], ["x.ts", "x.csproj.bak"]],
+      ["./src/**/item.ts", ["src/item.ts", "src/nested/deep/item.ts"], ["nested/src/item.ts", "SRC/item.ts"]],
+      [String.raw`src/\[draft\]\?.ts`, ["src/[draft]?.ts"], ["src/d1.ts", "src/[draft]1.ts"]],
+      ["[[]draft[]].ts", ["[draft].ts"], ["d.ts", "draft.ts"]],
+      ["!keep.ts", ["!keep.ts"], ["keep.ts", "other.ts"]],
+      ["test[123.ts", ["test[123.ts"], ["test1.ts"]],
+      ["test[4-0].ts", [], ["test2.ts", "test4.ts"]],
+      ["@(src|lib)/*.ts", ["@(src|lib)/x.ts"], ["src/x.ts", "lib/x.ts"]],
+      ["v{1..3}/x", ["v{1..3}/x"], ["v1/x", "v3/x"]],
+    ] satisfies [string, string[], string[]][])("matches %s relative to the configured root", (pattern, admitted, rejected) => {
+      for (const file of admitted) expect(matchesIncludeIgnored(file, [pattern]), file).toBe(true);
+      for (const file of rejected) expect(matchesIncludeIgnored(file, [pattern]), file).toBe(false);
+    });
+
+    it("normalizes native candidate separators without folding case", () => {
+      expect(matchesIncludeIgnored(path.join("SRC", "test1.ts"), ["SRC/test[12].ts"])).toBe(true);
+      expect(matchesIncludeIgnored(path.join("src", "test1.ts"), ["SRC/test[12].ts"])).toBe(false);
+    });
+
+    it("uses class prefixes to reopen only viable ignored and automatically excluded directories", () => {
+      fs.writeFileSync(path.join(tempDir, ".gitignore"), "ignored-*\n");
+      const ignore = createIgnoreFilter(tempDir);
+      const gitIgnore = createGitIgnoreFilter(tempDir);
+      const ignored = ["ignored-[12]/v[0-4]/chosen.ts"];
+      const defaults = createDefaultExcludePatterns();
+      const options = { purpose: "index" as const, includeExcluded: ["build-[12]/v[0-4]/chosen.ts"] };
+      const traverse = (dir: string) => shouldTraverseDirectory(path.join(tempDir, dir), tempDir, defaults, ignore, ignored, gitIgnore, options);
+      const admit = (file: string) => shouldIncludeFile(path.join(tempDir, file), tempDir, ["**/*.ts"], defaults, ignore, ignored, gitIgnore, options);
+      for (const prefix of ["ignored-", "build-"]) {
+        expect(traverse(`${prefix}1`)).toBe(true);
+        expect(traverse(`${prefix}1/v4`)).toBe(true);
+        expect(traverse(`${prefix}3`)).toBe(false);
+        expect(traverse(`${prefix}1/v5`)).toBe(false);
+        expect(admit(`${prefix}1/v4/chosen.ts`)).toBe(true);
+        expect(admit(`${prefix}1/v4/sibling.ts`)).toBe(false);
+      }
+    });
+
+    it("keeps protected metadata and host stores closed even to matching class opt-ins", () => {
+      const ignore = createIgnoreFilter(tempDir);
+      for (const file of [".git/state.ts", ".opencode/index/state.ts", ".codebase-index/history/state.ts", ".claude/index/state.ts"]) {
+        const selection = ["[.]*/**"];
+        expect(matchesIncludeIgnored(file, selection)).toBe(true);
+        expect(shouldIncludeFile(path.join(tempDir, file), tempDir, ["**/*.ts"], createDefaultExcludePatterns(), ignore,
+          selection, createGitIgnoreFilter(tempDir), { includeExcluded: selection }), file).toBe(false);
+      }
+    });
   });
 
   describe("createIgnoreFilter", () => {

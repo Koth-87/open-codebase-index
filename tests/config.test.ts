@@ -108,8 +108,8 @@ describe("config schema", () => {
     });
 
     it("normalizes indexing.includeExcluded project-relative patterns", () => {
-      expect(parseConfig({ indexing: { includeExcluded: [" build\\generated.ts ", "", "./dist/file.js"] } }).indexing.includeExcluded)
-        .toEqual(["build/generated.ts", "dist/file.js"]);
+      expect(parseConfig({ indexing: { includeExcluded: [" build/\\[generated\\].ts ", "", "./dist/file.js"] } }).indexing.includeExcluded)
+        .toEqual(["build/\\[generated\\].ts", "dist/file.js"]);
     });
 
     it("uses the default for invalid indexing.includeExcluded values", () => {

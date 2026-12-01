@@ -5,7 +5,11 @@ use std::path::Path;
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 pub fn xxhash_content(content: &str) -> String {
-    format!("{:016x}", xxh3_64(content.as_bytes()))
+    xxhash_bytes(content.as_bytes())
+}
+
+pub fn xxhash_bytes(bytes: &[u8]) -> String {
+    format!("{:016x}", xxh3_64(bytes))
 }
 
 pub fn xxhash_file(file_path: &str) -> Result<String> {

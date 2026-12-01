@@ -10,6 +10,7 @@ import type { VisualizationNode } from "./visualize/types.js";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
 
+import { decodeSourceText } from "../documents/source-text.js";
 import { estimateTokens } from "../utils/cost.js";
 import { throwIfOperationAborted } from "../utils/operation-control.js";
 import { formatCallGraphCoverage } from "../indexer/call-graph-coverage.js";
@@ -285,7 +286,7 @@ function sourceEvidence(
       const sourcePath = projectRoot && !path.isAbsolute(symbol.filePath)
         ? path.resolve(projectRoot, symbol.filePath)
         : symbol.filePath;
-      lines = readFileSync(sourcePath, "utf8").split(/\r?\n/);
+      lines = decodeSourceText(readFileSync(sourcePath)).split(/\r?\n/);
     } catch {
       lines = null;
     }

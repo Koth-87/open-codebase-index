@@ -93,6 +93,11 @@ pub fn hash_content(content: String) -> String {
 }
 
 #[napi]
+pub fn hash_bytes(bytes: Buffer) -> String {
+    hasher::xxhash_bytes(&bytes)
+}
+
+#[napi]
 pub fn hash_file(file_path: String) -> Result<String> {
     hasher::xxhash_file(&file_path).map_err(|e| Error::from_reason(e.to_string()))
 }

@@ -91,6 +91,9 @@ function createMockNativeBinding() {
     hashFile: () => {
       throw error;
     },
+    hashBytes: () => {
+      throw error;
+    },
     extractCalls: () => {
       throw error;
     },

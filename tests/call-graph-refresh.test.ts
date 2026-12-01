@@ -22,7 +22,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function write(file: string, source: string): void {
+function write(file: string, source: string | Buffer): void {
   const destination = path.join(root, file);
   fs.mkdirSync(path.dirname(destination), { recursive: true });
   fs.writeFileSync(destination, source);
@@ -88,7 +88,7 @@ describe("call graph refresh selection", () => {
     for (const parsed of parseFiles(Object.entries(sources).map(([file, content]) => ({ path: file, content })),
       undefined, undefined, false, true)) {
       previousHashes.set(parsed.path, parsed.hash);
-      await first.recordParsedSource(parsed.path, parsed.hash, parsed, resolver);
+      await first.recordParsedSource(parsed.path, parsed.hash, parsed.hash, parsed, resolver);
     }
     const published = first.snapshotPublication();
     if (published.action !== "replace") throw new Error("Fixture must publish complete dependency proof");
@@ -147,6 +147,23 @@ describe("call graph refresh selection", () => {
     expect(await refresh.selectAdditionalFiles(available, new Set(["barrel.ts"])))
       .toEqual(["app.ts", "outer.ts", "target.ts", "unrelated.ts", "legacy/common.js"]);
   });
+});
+
+it("reuses structural dependency proofs with BOM-marked and rejected sources", async () => {
+  write("plain.ts", "export function plain() { return 1; }");
+  write("bom.ts", "\uFEFFexport function bom() { return 2; }");
+  write("wide.ts", Buffer.from("\uFEFFexport function wide() { return 3; }", "utf16le"));
+  write("invalid.ts", Buffer.from([0xc3, 0x28]));
+  const index = new Indexer(root, config("structural"), "codex", { indexPath: path.join(root, "store") });
+  try {
+    const first = await index.index(undefined, { diagnostics: true });
+    expect(first.diagnostics?.preparation).toMatchObject({ preparedFiles: 3, unsupportedEncodingFiles: 1 });
+    write("plain.ts", "export function plain() { return 4; }");
+    const refresh = await index.index(undefined, { diagnostics: true });
+    expect(refresh.diagnostics?.preparation).toMatchObject({ preparedFiles: 1, unsupportedEncodingFiles: 0 });
+  } finally {
+    await index.close();
+  }
 });
 
 function readEmbeddingInputs(body: RequestInit["body"]): string[] {

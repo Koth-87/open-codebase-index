@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "fs";
 import * as path from "path";
 import { parseConfig } from "../config/schema.js";
+import { decodeSourceText } from "../documents/source-text.js";
 import type { HostMode } from "../config/host.js";
 import type { CallEdgeData, PathHopData, SymbolData } from "../native/index.js";
 import { Indexer } from "../indexer/index.js";
@@ -219,7 +220,7 @@ function exactSymbolSearchResults(
       throwIfOperationAborted(signal);
       let content = "";
       try {
-        content = readFileSync(symbol.filePath, "utf-8")
+        content = decodeSourceText(readFileSync(symbol.filePath))
           .split("\n")
           .slice(symbol.startLine - 1, symbol.endLine)
           .join("\n");

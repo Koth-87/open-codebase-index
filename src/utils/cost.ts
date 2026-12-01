@@ -29,6 +29,7 @@ export interface DryRunEstimate {
   filesCount: number;
   chunksCount: number;
   tokensToEmbed: number;
+  unsupportedEncodingFiles?: number;
 }
 
 export function estimateTokens(text: string): number {
@@ -119,7 +120,8 @@ This measures prepared inputs before reuse. Even a clean force index can reuse a
 embedding prepared earlier in the run; incremental and shared indexes can also
 reuse existing embeddings. With the same token accounting and no retries, this
 number is an upper bound on the embedding workload.
-` + (estimate.diagnostics ? `\n${formatCorpusDiagnostics(estimate.diagnostics)}` : "");
+` + (estimate.unsupportedEncodingFiles ? `\nFiles omitted for unsupported source encoding: ${estimate.unsupportedEncodingFiles.toLocaleString()}\n` : "")
+  + (estimate.diagnostics ? `\n${formatCorpusDiagnostics(estimate.diagnostics)}` : "");
 }
 
 // Render only the aggregate report. The surrounding IndexStats may also contain

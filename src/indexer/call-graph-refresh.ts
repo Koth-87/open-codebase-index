@@ -112,9 +112,11 @@ interface CallGraphRefresh {
   recordParsedSource(
     file: string,
     hash: string,
-    parsed: { hash: string; moduleSyntax?: ModuleSyntaxData },
+    readHash: string | undefined,
+    parsed: { moduleSyntax?: ModuleSyntaxData },
     resolver: Pick<LocalModuleCallResolver, "getModuleDependencyProbes">,
   ): Promise<void> | undefined;
+  recordUnsupportedSource(file: string, hash: string, readHash: string | undefined): void;
   snapshotPublication(): SnapshotPublication;
 }
 
@@ -216,13 +218,17 @@ export async function prepareCallGraphRefresh(options: RefreshOptions): Promise<
         dependenciesDirty = true;
       }
     },
-    recordParsedSource(file, hash, parsed, resolver) {
-      if (!dependencies || !isJavaScriptFamilyFilePath(file) || parsed.hash !== hash || !parsed.moduleSyntax?.valid) return;
+    recordParsedSource(file, hash, readHash, parsed, resolver) {
+      if (!dependencies || !isJavaScriptFamilyFilePath(file) || readHash !== hash || !parsed.moduleSyntax?.valid) return;
       const { imports, reexports, usesPackageFormat } = resolver.getModuleDependencyProbes(file, parsed.moduleSyntax);
       if (usesPackageFormat) {
         return formats.forFile(file).then((format) => { dependencies.set(file, { hash, imports, reexports, format }); });
       }
       dependencies.set(file, { hash, imports, reexports });
+    },
+    recordUnsupportedSource(file, hash, readHash) {
+      if (!dependencies || !isJavaScriptFamilyFilePath(file) || readHash !== hash) return;
+      dependencies.set(file, { hash, imports: [], reexports: [] });
     },
     snapshotPublication() {
       if (dependencies && !dependenciesDirty) return { action: "keep" };

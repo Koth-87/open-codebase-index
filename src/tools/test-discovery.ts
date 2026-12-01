@@ -4,6 +4,7 @@ import type { CallEdgeData, ModuleCallData, ParsedFile, SymbolData } from "../na
 import type { OperationControl } from "../utils/operation-control.js";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
+import { decodeSourceText, UnsupportedSourceEncodingError } from "../documents/source-text.js";
 import { parseFiles } from "../native/index.js";
 import { isTestPath } from "../indexer/intent-aware-ranking.js";
 import { tokenizeTextForRanking } from "../indexer/definition-ranking.js";
@@ -83,7 +84,10 @@ async function readSource(root: string, filePath: string, markCapped: () => void
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     throwIfOperationAborted(control?.signal);
     if (bytesRead > TEST_DISCOVERY_MAX_FILE_BYTES) { markCapped(); return undefined; }
-    return buffer.subarray(0, bytesRead).toString("utf8");
+    return decodeSourceText(buffer.subarray(0, bytesRead));
+  } catch (error) {
+    if (error instanceof UnsupportedSourceEncodingError) return undefined;
+    throw error;
   } finally {
     await handle.close();
   }

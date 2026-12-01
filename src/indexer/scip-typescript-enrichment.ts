@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { CallEdgeData, SymbolData } from "../native/types.js";
+import { decodeSourceText } from "../documents/source-text.js";
 
 export const SCIP_TYPESCRIPT_ADAPTER_VERSION = "1";
 const DEFINITION_ROLE = 1;
@@ -322,7 +323,7 @@ function buildPrepared(
       if (!isWithinRoot(realPath, root) || !sourceStat.isFile() || sourceStat.size > maxSourceBytes) continue;
       if (acceptedSourceBytes + sourceStat.size > maxSourceBytes) continue;
       acceptedSourceBytes += sourceStat.size;
-      source = fs.readFileSync(realPath, "utf8");
+      source = decodeSourceText(fs.readFileSync(realPath));
     } catch {
       continue;
     }

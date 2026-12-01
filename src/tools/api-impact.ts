@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import * as path from "node:path";
 
 import type { ApiFetchUsageData, ApiRouteUsageData } from "../native/index.js";
+import { decodeSourceText, UnsupportedSourceEncodingError } from "../documents/source-text.js";
 import { extractApiUsages } from "../native/index.js";
 import { isTestPath } from "../indexer/intent-aware-ranking.js";
 import type { OperationControl } from "../utils/operation-control.js";
@@ -64,7 +65,10 @@ async function readScopedFile(projectRoot: string, relativePath: string): Promis
     const buffer = Buffer.alloc(API_IMPACT_MAX_FILE_BYTES + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     if (bytesRead > API_IMPACT_MAX_FILE_BYTES) return undefined;
-    return buffer.subarray(0, bytesRead).toString("utf8");
+    return decodeSourceText(buffer.subarray(0, bytesRead));
+  } catch (error) {
+    if (error instanceof UnsupportedSourceEncodingError) return undefined;
+    throw error;
   } finally {
     await handle.close();
   }

@@ -31,6 +31,7 @@ import {
   ChunkMetadata,
   ChunkData,
   hashFile,
+  hashBytes,
   hashContent,
   extractCalls,
   parseFileAsText,
@@ -135,6 +136,7 @@ import {
   readLocalModuleResolutionState,
 } from "./call-graph-refresh.js";
 import { generatePreparedChunkId, PDF_EXTRACTION_VERSION, prepareDocument, prepareDocuments, type PreparedDocument } from "../documents/prepare.js";
+import { decodeSourceText, SOURCE_TEXT_VERSION, UnsupportedSourceEncodingError } from "../documents/source-text.js";
 import { PdfExtractionError } from "../documents/pdf.js";
 import {
   prepareScipTypeScriptEnrichment,
@@ -787,6 +789,7 @@ const GLOBAL_PATH_STORAGE_VERSION = "1";
 type BranchMigrationVersionRecord = readonly [prefix: string, version: string];
 
 const BRANCH_MIGRATION_VERSIONS = {
+  sourceText: ["index.sourceTextVersion", SOURCE_TEXT_VERSION],
   javaScriptParser: ["index.parser.javascriptVersion", "3"],
   swiftParser: ["index.parser.swiftVersion", "2"],
   metalParser: ["index.parser.metalVersion", "1"],
@@ -1989,7 +1992,8 @@ export class Indexer {
   }
 
   private selectedFileProof(file: string, hash: string, selection: string): string {
-    const base = selection ? `${hash}:${selection}` : hash;
+    let base = selection ? `${hash}:${selection}` : hash;
+    if (path.extname(file).toLowerCase() !== ".pdf") base += `:${SOURCE_TEXT_VERSION}`;
     if (this.xmlLanguageOverride(file)) return `${base}:mapped-xml-v1:${this.xmlPolicyKey}`;
     if (this.xmlSubtree && file.toLowerCase().endsWith(".xml")) return `${base}:${this.xmlPolicyKey}`;
     return this.csharpPolicy && path.extname(file).toLowerCase() === ".cs" ? `${base}:${this.csharpPolicy}` : base;
@@ -3505,9 +3509,9 @@ export class Indexer {
     if (isMarkup || declarationSource) {
       let pending = markupContentCache.get(filePath);
       if (!pending) {
-        pending = fsPromises.readFile(filePath, "utf-8").then((content) => {
+        pending = fsPromises.readFile(filePath).then((bytes) => {
           const [parsed] = parseFiles(
-            [{ path: filePath, content, language: this.xmlLanguageOverride(filePath) }],
+            [{ path: filePath, content: decodeSourceText(bytes), language: this.xmlLanguageOverride(filePath) }],
             this.config.indexing.linesPerChunk,
             this.config.indexing.maxChunksPerFile,
             false, false, this.csharpMaxBytes, this.xmlSubtree,
@@ -3533,7 +3537,7 @@ export class Indexer {
       if (content !== undefined) return { content, startLine: metadata.startLine, endLine: metadata.endLine };
     }
 
-    const source = await fsPromises.readFile(filePath, "utf-8");
+    const source = decodeSourceText(await fsPromises.readFile(filePath));
     const hasTerminalNewline = source.endsWith("\n");
     const lines = source.split("\n");
     if (hasTerminalNewline) lines.pop();
@@ -4873,8 +4877,9 @@ export class Indexer {
   private async prepareIndexBatch<T extends Pick<ChangedFileDescriptor, "storedPath" | "materializedPath">>(
     batch: readonly T[], signal?: AbortSignal,
     onReadError?: (descriptor: T, error: unknown) => void,
-    onPrepareError?: (descriptor: T, error: unknown) => void,
+    onPrepareError?: (descriptor: T, error: unknown, readHash?: string) => void,
     counts?: CorpusDiagnostics["preparation"],
+    verifyJavaScriptBytes = false,
   ) {
     const { linesPerChunk, maxChunksPerFile } = this.config.indexing;
     const loaded = await Promise.all(batch.map(async (descriptor) => {
@@ -4889,12 +4894,22 @@ export class Indexer {
     }));
     const readable = loaded.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     const sources = readable.filter(({ descriptor }) => path.extname(descriptor.storedPath).toLowerCase() !== ".pdf");
+    const encodingErrors = new Map<string, UnsupportedSourceEncodingError>();
     const preparedSources = await prepareDocuments(
       sources.map(({ descriptor, bytes }) => ({ path: descriptor.storedPath, bytes, language: this.xmlLanguageOverride(descriptor.storedPath) })),
       linesPerChunk, signal, maxChunksPerFile, true, this.csharpMaxBytes, this.xmlSubtree,
+      (filePath, error) => encodingErrors.set(filePath, error),
     );
     const byPath = new Map(preparedSources.map((prepared) => [prepared.path, prepared]));
     const entries = await Promise.all(readable.map(async ({ descriptor, bytes }) => {
+      // Only the incremental JS graph snapshot needs a proof of the exact bytes parsed.
+      const readHash = verifyJavaScriptBytes && isJavaScriptFamilyFilePath(descriptor.storedPath) ? hashBytes(bytes) : undefined;
+      const encodingError = encodingErrors.get(descriptor.storedPath);
+      if (encodingError) {
+        if (counts) counts.unsupportedEncodingFiles++;
+        onPrepareError?.(descriptor, encodingError, readHash);
+        return null;
+      }
       try {
         const prepared = path.extname(descriptor.storedPath).toLowerCase() === ".pdf"
           ? await prepareDocument(descriptor.storedPath, bytes, linesPerChunk, signal, maxChunksPerFile)
@@ -4903,7 +4918,7 @@ export class Indexer {
           if (counts) counts.parseFailures++;
           return null;
         }
-        return { prepared, descriptor, sourceContent: prepared.kind === "source" ? bytes.toString("utf-8") : "" };
+        return { prepared, descriptor, readHash, sourceContent: prepared.kind === "source" ? prepared.sourceContent : "" };
       } catch (error) {
         if (isOperationInterruption(error)) throw error;
         onPrepareError?.(descriptor, error);
@@ -5000,11 +5015,14 @@ export class Indexer {
     let filesCount = 0;
     let chunksCount = 0;
     let tokensToEmbed = 0;
+    let unsupportedEncodingFiles = 0;
     for (const batch of iterateOrderedFileBatches(files, (f) => f.size, this.fileBatchLimits)) {
       throwIfOperationAborted(options.signal);
       const entries = await this.prepareIndexBatch(batch.map((file) => ({
         storedPath: this.toStoredFilePath(file.path), materializedPath: file.path, sourceRoot: file.sourceRoot,
-      })), options.signal, undefined, undefined, diagnostics?.preparation);
+      })), options.signal, undefined, (_descriptor, error) => {
+        if (error instanceof UnsupportedSourceEncodingError) unsupportedEncodingFiles++;
+      }, diagnostics?.preparation);
       filesCount += entries.length;
       for (const { prepared, sourceContent, descriptor } of entries) {
         for (const { texts } of this.prepareIndexChunks(prepared, sourceContent, maxChunkTokens, contract, diagnostics, descriptor.sourceRoot)) {
@@ -5014,7 +5032,7 @@ export class Indexer {
       }
     }
 
-    return { filesCount, chunksCount, tokensToEmbed, ...(diagnostics && { diagnostics }) };
+    return { filesCount, chunksCount, tokensToEmbed, ...(unsupportedEncodingFiles && { unsupportedEncodingFiles }), ...(diagnostics && { diagnostics }) };
   }
 
   async index(onProgress?: ProgressCallback, options: IndexOperationOptions = {}): Promise<IndexStats> {
@@ -5200,6 +5218,7 @@ export class Indexer {
     let keywordTokenizerUpdated = false;
 
     const migrationSuffix = branchMigrationMetadataSuffix(this.getBranchCatalogKey());
+    const sourceTextChanged = !isBranchMigrationVersionCurrent(database, migrationSuffix, BRANCH_MIGRATION_VERSIONS.sourceText);
     const reparseCachedJavaScriptFiles = !isBranchMigrationVersionCurrent(database, migrationSuffix, BRANCH_MIGRATION_VERSIONS.javaScriptParser);
     const reparseCachedSwiftFiles = !isBranchMigrationVersionCurrent(database, migrationSuffix, BRANCH_MIGRATION_VERSIONS.swiftParser);
     const reparseCachedMetalFiles = !isBranchMigrationVersionCurrent(database, migrationSuffix, BRANCH_MIGRATION_VERSIONS.metalParser);
@@ -5355,6 +5374,7 @@ export class Indexer {
 
       const fileCache = kbProofs && !this.isFileInProjectRoot(storedPath) ? kbProofs : this.fileHashCache;
       const cachedHashMatches = previousXmlPolicy !== "pending" && fileCache.get(storedPath) === fileProof
+        && !(sourceTextChanged && path.extname(storedPath).toLowerCase() !== ".pdf")
         && !(policyChanged && path.extname(storedPath).toLowerCase() === ".cs");
       if (!cachedHashMatches) graphRefresh.recordSourceChange(storedPath);
       const needsCallGraphRefresh = cachedHashMatches && graphRefresh.cachedSourceNeedsRefresh(storedPath, hasPhpOrCFamilyChunks);
@@ -5513,7 +5533,13 @@ export class Indexer {
         throwIfOperationAborted(signal);
         const descriptor = sourceDescriptorsByPath.get(filePath);
         if (!descriptor) return undefined;
-        const content = await fsPromises.readFile(descriptor.materializedPath, "utf-8");
+        let content: string;
+        try {
+          content = decodeSourceText(await fsPromises.readFile(descriptor.materializedPath));
+        } catch (error) {
+          if (error instanceof UnsupportedSourceEncodingError) return undefined;
+          throw error;
+        }
         throwIfOperationAborted(signal);
         if (unchangedFilePaths.has(descriptor.storedPath)) {
           const symbols = database.getSymbolsForFiles([descriptor.storedPath], branchCatalogKey);
@@ -5654,18 +5680,18 @@ export class Indexer {
             currentFileHashes.delete(descriptor.storedPath);
             stats.parseFailures.push(`${descriptor.storedPath}: ${getErrorMessage(error)}`);
           },
-          (descriptor, error) => {
-            // A parser that could not load or release resources says nothing about
-            // the file. Drop its proof, as for a read failure, so the next run
-            // retries it; deterministic failures keep the proof until bytes change.
-            if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
+          (descriptor, error, readHash) => {
+            if (error instanceof UnsupportedSourceEncodingError) {
+              graphRefresh.recordUnsupportedSource(descriptor.storedPath, descriptor.hash, readHash);
+            } else if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
+              // The parser could not run; retry preparation even if the bytes do not change.
               currentFileHashes.delete(descriptor.storedPath);
             }
             const diagnostic = error instanceof PdfExtractionError
               ? `[${error.details.code}] ${error.message}`
               : getErrorMessage(error);
             stats.parseFailures.push(`${descriptor.storedPath}: ${diagnostic}`);
-          }, diagnostics?.preparation);
+          }, diagnostics?.preparation, isStructural && this.config.scope === "project" && !scipConfig.enabled);
         const parseMs = performance.now() - parseStartTime;
         this.logger.recordFilesParsed(parsedFiles.length);
         this.logger.recordParseDuration(parseMs);
@@ -5781,7 +5807,7 @@ export class Indexer {
           if (parsed.kind === "source") {
             localModuleResolver.seedModule(parsed.path, { content: sourceContent, symbols: fileSymbols, moduleSyntax: parsed.moduleSyntax });
           }
-          const pendingProof = graphRefresh.recordParsedSource(descriptor.storedPath, descriptor.hash, parsed, localModuleResolver);
+          const pendingProof = graphRefresh.recordParsedSource(descriptor.storedPath, descriptor.hash, entry.readHash, parsed, localModuleResolver);
           if (pendingProof) await pendingProof;
 
           const fileLanguage = parsed.symbols[0]?.language ?? parsed.chunks[0]?.language;

@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Auxiliary config watcher recovery**: Deliver confirmed external config deletions after switching to polling, even when the project's source ignore file is temporarily unreadable.
 - **Evaluation sweeps**: Preserve fixed search overrides on axes that are not swept.
 - **Call paths**: Report only chains supported by resolved calls in the branch call graph. Unresolved call sites remain available as direct evidence.
+- Indexing, dry runs and source excerpts consistently decode UTF-8 and BOM-marked UTF-16 source. Unsupported source encodings are reported and omitted instead of indexing replacement characters or NUL-interleaved text.
 
 - Partial project `embedding` settings retain unrelated global batch limits. MCP knowledge-base operations launched with `--config` use the selected file and its index settings instead of switching to the host configuration.
 
@@ -38,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- Normal incremental indexing revisits previously cached source files once to apply strict decoding; unchanged embedding inputs remain eligible for reuse. Run indexing before retrying embedding batches saved under the old decoding policy. No force rebuild is required for this change.
 - Existing hybrid indexes use the old cache identity and need re-embedding. To retain a rollback path, build the new index at a separate location before switching clients. Structural indexes do not need re-embedding. Do not run different versions or incompatible embedding configurations against the same shared store.
 - Manual embedding retry refuses unverifiable saved prompts rather than submitting them. Reindex from current source with a compatible configuration. If a pre-upgrade global clear was interrupted, finish recovery with the originating version and settings before upgrading; the new version leaves its recovery marker intact.
 

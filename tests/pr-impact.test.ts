@@ -30,6 +30,7 @@ function copyIndexedMigrationMetadataToBranch(database: Database, catalogIdentit
     "index.embeddingSelection",
     "index.callGraphResolutionVersion",
     "index.callGraphStorageVersion",
+    "index.sourceTextVersion",
     "index.parser.javascriptVersion",
     "index.parser.swiftVersion",
     "index.parser.metalVersion",

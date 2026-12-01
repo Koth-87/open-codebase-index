@@ -69,6 +69,10 @@ export function hashFile(filePath: string): string {
   return native.hashFile(filePath);
 }
 
+export function hashBytes(bytes: Buffer): string {
+  return native.hashBytes(bytes);
+}
+
 export function extractCalls(content: string, language: string): CallSiteData[] {
   return native.extractCalls(content, language);
 }

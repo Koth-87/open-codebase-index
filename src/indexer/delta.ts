@@ -2,6 +2,7 @@ import * as path from "path";
 import { metadataHashes } from "./embedding-identity.js";
 import { existsSync, readFileSync, rmSync, mkdirSync } from "fs";
 
+import { decodeSourceText } from "../documents/source-text.js";
 import { Database, VectorStore, InvertedIndex, ChunkData, ChunkType } from "../native/index.js";
 
 export interface DeltaIndexes {
@@ -118,7 +119,7 @@ function bufferToFloat32Array(buf: Buffer): Float32Array {
 
 function getChunkContent(chunk: ChunkData): string | null {
   try {
-    const content = readFileSync(chunk.filePath, "utf-8");
+    const content = decodeSourceText(readFileSync(chunk.filePath));
     const lines = content.split("\n");
     return lines.slice(chunk.startLine - 1, chunk.endLine).join("\n");
   } catch {

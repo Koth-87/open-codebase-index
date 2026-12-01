@@ -5,12 +5,13 @@ import * as path from "node:path";
 import { parseFileAsText, parseFiles } from "../native/index.js";
 import { throwIfOperationAborted } from "../utils/operation-control.js";
 import { extractPdfText } from "./pdf.js";
+import { decodeSourceText, UnsupportedSourceEncodingError } from "./source-text.js";
 
 export const PDF_EXTRACTION_VERSION = "pdfjs-v1";
 
-export interface PreparedDocument extends ParsedFile {
-  kind: "source" | "pdf";
-}
+export type PreparedDocument = ParsedFile & (
+  { kind: "source"; sourceContent: string } | { kind: "pdf" }
+);
 
 export interface DocumentInput {
   language?: "xml";
@@ -33,9 +34,9 @@ export async function prepareDocument(
 ): Promise<PreparedDocument> {
   throwIfOperationAborted(signal);
   if (!isPdf(filePath)) {
-    const content = Buffer.from(bytes).toString("utf-8");
+    const content = decodeSourceText(bytes);
     const parsed = parseFiles([{ path: filePath, content }], linesPerChunk, maxMarkupChunks, false, includeModuleSyntax, csharpMaxBytes)[0];
-    return { ...parsed, kind: "source" };
+    return { ...parsed, kind: "source", sourceContent: content };
   }
 
   const extracted = await extractPdfText(bytes, { signal });
@@ -67,14 +68,22 @@ export async function prepareDocuments(
   includeModuleSyntax?: boolean,
   csharpMaxBytes?: number,
   xmlSubtree?: Parameters<typeof parseFiles>[6],
+  onEncodingError?: (path: string, error: UnsupportedSourceEncodingError) => void,
 ): Promise<PreparedDocument[]> {
   throwIfOperationAborted(signal);
-  const sourceFiles = files.filter((file) => !isPdf(file.path));
-  const sourceDocuments = parseFiles(sourceFiles.map((file) => ({
-    path: file.path,
-    language: file.language,
-    content: Buffer.from(file.bytes).toString("utf-8"),
-  })), linesPerChunk, maxMarkupChunks, false, includeModuleSyntax, csharpMaxBytes, xmlSubtree).map((parsed) => ({ ...parsed, kind: "source" as const }));
+  const sourceFiles = files.flatMap((file) => {
+    if (isPdf(file.path)) return [];
+    try {
+      return [{ path: file.path, language: file.language, content: decodeSourceText(file.bytes) }];
+    } catch (error) {
+      if (!onEncodingError || !(error instanceof UnsupportedSourceEncodingError)) throw error;
+      onEncodingError(file.path, error);
+      return [];
+    }
+  });
+  const sourceByPath = new Map(sourceFiles.map(({ path, content }) => [path, content]));
+  const sourceDocuments = parseFiles(sourceFiles, linesPerChunk, maxMarkupChunks, false, includeModuleSyntax, csharpMaxBytes, xmlSubtree)
+    .map((parsed) => ({ ...parsed, kind: "source" as const, sourceContent: sourceByPath.get(parsed.path)! }));
   throwIfOperationAborted(signal);
   const pdfDocuments = await Promise.all(
     files.filter((file) => isPdf(file.path)).map((file) =>

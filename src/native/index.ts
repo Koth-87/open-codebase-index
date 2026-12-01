@@ -44,6 +44,7 @@ export {
   parseFiles,
   hashContent,
   hashFile,
+  hashBytes,
   extractCalls,
   extractModuleSyntax,
   extractApiUsages,

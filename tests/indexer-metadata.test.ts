@@ -153,9 +153,9 @@ describe("persisted index metadata", () => {
     expect(readBranchCatalog()).toEqual(before.catalog);
   });
 
-  it("keeps the committed symbol and only the metadata prefix when a post-commit model write fails", async () => {
+  it("rolls back the committed catalog with the metadata when an embedding-path model write fails", async () => {
     await seedModelWriteFailure();
-    const before = readMetadata("hybrid");
+    const before = { metadata: readMetadata("hybrid"), catalog: readBranchCatalog() };
     writeSource("committedMetadataSymbol");
     const phases: string[] = [];
 
@@ -164,8 +164,9 @@ describe("persisted index metadata", () => {
     expect(embeddingInputs).toEqual([expect.stringContaining("committedMetadataSymbol")]);
     expect(phases).toContain("storing");
     expect(phases).not.toContain("complete");
-    expect(readBranchCatalog().symbols.map(({ name }) => name)).toEqual(["committedMetadataSymbol"]);
-    expect(readMetadata("hybrid")).toEqual({ ...before, "index.version": "1" });
+    // The compatibility record commits with the catalog it describes.
+    expect(readBranchCatalog()).toEqual(before.catalog);
+    expect(readMetadata("hybrid")).toEqual(before.metadata);
   });
 
   function expectTimestamps(mode: Mode, created: string, updated: string): void {

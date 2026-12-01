@@ -95,7 +95,7 @@ describe("embedding strategy publication recovery", () => {
   ));
 
   function crashOnInsert(key: string, value?: string): void {
-    const when = value === undefined ? `NEW.key = '${key}'` : `NEW.key = '${key}' AND NEW.value = '${value}'`;
+    const when = value === undefined ? `NEW.key LIKE '${key}'` : `NEW.key = '${key}' AND NEW.value = '${value}'`;
     withDb((db) => db.exec(`CREATE TRIGGER fixture_crash BEFORE INSERT ON metadata
       WHEN ${when} BEGIN SELECT RAISE(ABORT, '${CRASH}'); END;`));
   }
@@ -152,7 +152,7 @@ describe("embedding strategy publication recovery", () => {
       let output = "";
       const child = fork(worker, [], {
         execArgv: ["--import", "tsx"],
-        env: { ...process.env, TEST_PROJECT_ROOT: projectA, TEST_INDEX_PATH: indexPath, TEST_MODEL: MODEL, TEST_CRASH_ON_SET: crashOnSetKey },
+        env: { ...process.env, TEST_PROJECT_ROOT: projectA, TEST_INDEX_PATH: indexPath, TEST_MODEL: MODEL, TEST_CRASH_ON_SET_PREFIX: crashOnSetKey },
         stdio: ["ignore", "pipe", "pipe", "ipc"],
       });
       child.stdout?.on("data", (data) => { output += String(data); });
@@ -162,8 +162,9 @@ describe("embedding strategy publication recovery", () => {
   }
 
   describe("concern 1: interrupted strategy publication", () => {
-    // The first post-commit shared metadata write. Earlier writes stay durable.
-    const POST_COMMIT = "index.embeddingModel";
+    // The first metadata write after the catalog commit: a branch freshness proof.
+    // Earlier writes stay durable.
+    const POST_COMMIT = "index.parser.%";
 
     it("forced shared migration interrupted after its catalog commit resumes without regeneration", async () => {
       await seedSharedLegacyProject();
@@ -171,7 +172,7 @@ describe("embedding strategy publication recovery", () => {
       await run(projectA, "global", (indexer) => indexer.clearIndex());
       expect(meta()[k.pending]).toBe("true");
 
-      crashOnInsert(POST_COMMIT, MODEL);
+      crashOnInsert(POST_COMMIT);
       const forced = await embedCount(() => expect(index(projectA, "global")).rejects.toThrow(CRASH));
       expect(forced.embedded).toHaveLength(1);
       resume();
@@ -228,7 +229,7 @@ describe("embedding strategy publication recovery", () => {
     it("new project joining a shared store interrupted after its catalog commit", async () => {
       expect((await index(projectB, "global")).indexedChunks).toBe(1);
       const k = keys(projectA);
-      crashOnInsert(POST_COMMIT, MODEL);
+      crashOnInsert(POST_COMMIT);
       await expect(index(projectA, "global")).rejects.toThrow(CRASH);
       resume();
       const interrupted = meta();
@@ -248,9 +249,7 @@ describe("embedding strategy publication recovery", () => {
       expect((await index(projectA, "project")).indexedChunks).toBe(1);
       await run(projectA, "project", (indexer) => indexer.clearIndex());
       expect(meta()["index.version"]).toBeUndefined();
-      // After the dimensions write and before the original strategy write. An earlier
-      // crash on a store without a compatibility record is a separate limitation.
-      crashOnInsert("index.embeddingContract");
+      crashOnInsert(POST_COMMIT);
       await expect(index(projectA, "project")).rejects.toThrow(CRASH);
       resume();
       const interrupted = meta();
@@ -271,7 +270,7 @@ describe("embedding strategy publication recovery", () => {
       const k = keys(projectA);
       await run(projectA, "global", (indexer) => indexer.clearIndex());
 
-      const exit = await killWorker(POST_COMMIT);
+      const exit = await killWorker("index.parser.");
       expect(exit.output).toContain("crashing-on-set");
       expect(exit.code).not.toBe(0);
       expect(exit.output).not.toContain("index-complete");

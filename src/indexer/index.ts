@@ -4530,15 +4530,7 @@ export class Indexer {
     const existingCreatedAt = this.database.getMetadata("index.createdAt");
     const completeProjectEmbeddingStrategyReset = provider !== null && !this.hasProjectForceReembedPending();
 
-    this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
-    this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
-    // Keep the write order: after commit, a failed statement leaves earlier writes durable.
-    if (provider !== null) {
-      this.database.setMetadata("index.embeddingProvider", provider.provider);
-      this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
-      this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
-      this.database.setMetadata("index.embeddingContract", embeddingContract(provider, this.config.embeddingFallback));
-    }
+    this.saveCompatibilityRecord(provider);
     this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
     if (this.localModuleResolutionConfigHash !== null) {
       this.database.setMetadata(
@@ -4564,6 +4556,23 @@ export class Indexer {
 
     if (!existingCreatedAt) {
       this.database.setMetadata("index.createdAt", now);
+    }
+  }
+
+  /**
+   * The store-wide compatibility record read by validateIndexCompatibility: format
+   * version, path storage, and the embedding provider, model, dimensions, and
+   * contract. Callers write it in the transaction that commits the data it describes.
+   */
+  private saveCompatibilityRecord(provider: ConfiguredProviderInfo | null): void {
+    if (!this.database) return;
+    this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
+    this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
+    if (provider !== null) {
+      this.database.setMetadata("index.embeddingProvider", provider.provider);
+      this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
+      this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
+      this.database.setMetadata("index.embeddingContract", embeddingContract(provider, this.config.embeddingFallback));
     }
   }
 
@@ -5533,6 +5542,29 @@ export class Indexer {
     });
     let writeTransactionActive = false;
 
+    if (!isStructural && !database.getMetadata("index.version") && !this.hasStoredIndexData()
+      && !this.hasProjectForceReembedPending()) {
+      // A fresh or cleared store: declare its format before any artifact is written.
+      // Vector and keyword files are saved ahead of the catalog commit; if that commit
+      // is interrupted, leftovers without a record read as path-storage v1, 0D
+      // vectors, or a legacy strategy. The record is truthful for the empty store.
+      database.beginWriteTransaction();
+      try {
+        this.saveCompatibilityRecord(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+        this.publishCommittedEmbeddingStrategy(database, "none");
+        database.commitWriteTransaction();
+      } catch (error) {
+        try {
+          database.rollbackWriteTransaction();
+        } catch (rollbackError) {
+          this.logger.error("Failed to roll back empty-store compatibility record", {
+            error: getErrorMessage(rollbackError),
+          });
+        }
+        throw error;
+      }
+    }
+
     try {
       database.beginWriteTransaction();
       writeTransactionActive = true;
@@ -6161,6 +6193,12 @@ export class Indexer {
           !forceScopedReembed ? "none" : failedForcedChunkIds.size === 0 ? "complete" : "incomplete",
         );
       }
+      // The compatibility record must commit with the catalog it describes: on a
+      // fresh or cleared store, catalog data without it reads as path-storage v1
+      // or 0D vectors, which only a forced rebuild clears. Branch freshness proofs
+      // stay after the commit; their absence only causes revalidation.
+      if (isStructural) this.saveIndexMetadata(null);
+      else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
       if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
       throwIfOperationAborted(signal);
       database.commitWriteTransaction();
@@ -6199,8 +6237,6 @@ export class Indexer {
       if (!isStructural) database.setMetadata(this.getBranchMigrationMetadataKey("index.embeddingSelection"), selection);
       if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
       this.saveBranchCommit(database, indexedCommit);
-      if (isStructural) this.saveIndexMetadata(null);
-      else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
       this.indexCompatibility = { compatible: true };
 
       this.logger.recordIndexingEnd();

@@ -1,17 +1,26 @@
-// Child process for recovery-strategy-publication.test.ts: run one global index and
-// terminate the process without cleanup at a chosen metadata write.
+// Child process for recovery interruption tests: run one index and terminate the
+// process without cleanup at a chosen metadata write.
+//   TEST_CRASH_ON_SET         exact metadata key
+//   TEST_CRASH_ON_SET_PREFIX  metadata key prefix (alternative to the exact key)
+//   TEST_SCOPE                "global" (default) or "project"
+//   TEST_MODE                 "hybrid" (default) or "structural"
 import { createHash } from "node:crypto";
 import { writeSync } from "node:fs";
 
 import { parseConfig } from "../../src/config/schema.js";
 import { Indexer } from "../../src/indexer/index.js";
-import { Database } from "../../src/native/index.js";
+import { Database, VectorStore } from "../../src/native/index.js";
 
 const projectRoot = process.env.TEST_PROJECT_ROOT;
 const indexPath = process.env.TEST_INDEX_PATH;
 const model = process.env.TEST_MODEL;
 const crashKey = process.env.TEST_CRASH_ON_SET;
-if (!projectRoot || !indexPath || !model || !crashKey) throw new Error("recovery crash worker environment is incomplete");
+const crashPrefix = process.env.TEST_CRASH_ON_SET_PREFIX;
+const scope = process.env.TEST_SCOPE === "project" ? "project" : "global";
+const mode = process.env.TEST_MODE === "structural" ? "structural" : "hybrid";
+if (!projectRoot || !indexPath || !model || (!crashKey && !crashPrefix)) {
+  throw new Error("recovery crash worker environment is incomplete");
+}
 
 globalThis.fetch = async (_url, init) => {
   const { input } = JSON.parse(String(init?.body)) as { input: string[] };
@@ -25,11 +34,21 @@ globalThis.fetch = async (_url, init) => {
 };
 
 // Terminate without cleanup just before the chosen metadata write: every earlier
-// statement and commit is durable, the lease is left behind.
+// statement and commit is durable, the lease is left behind. With
+// TEST_CRASH_AFTER_VECTOR_SAVE=1 only a write after a vector-store save matches,
+// that is, after artifacts were saved and before the catalog commit.
+const afterVectorSave = process.env.TEST_CRASH_AFTER_VECTOR_SAVE === "1";
+let vectorsSaved = false;
+const originalSave = VectorStore.prototype.save;
+VectorStore.prototype.save = function trackSave(this: VectorStore): void {
+  originalSave.call(this);
+  vectorsSaved = true;
+};
 const originalSet = Database.prototype.setMetadata;
 Database.prototype.setMetadata = function crashOnSet(this: Database, key: string, value: string): void {
-  if (key === crashKey) {
-    writeSync(1, "crashing-on-set\n");
+  const matches = key === crashKey || (crashPrefix !== undefined && key.startsWith(crashPrefix));
+  if (matches && (!afterVectorSave || vectorsSaved)) {
+    writeSync(1, `crashing-on-set ${key}\n`);
     process.kill(process.pid, "SIGKILL");
     const until = Date.now() + 10_000;
     while (Date.now() < until) { /* wait for the kill */ }
@@ -38,10 +57,10 @@ Database.prototype.setMetadata = function crashOnSet(this: Database, key: string
 };
 
 const indexer = new Indexer(projectRoot, parseConfig({
-  scope: "global",
+  scope,
   embeddingProvider: "custom",
   customProvider: { baseUrl: "http://localhost:11434/v1", model, dimensions: 8, concurrency: 1, requestIntervalMs: 0 },
-  indexing: { watchFiles: false, requireProjectMarker: false, autoGc: false, retries: 0, gitBlame: { enabled: false } },
+  indexing: { mode, watchFiles: false, requireProjectMarker: false, autoGc: false, retries: 0, gitBlame: { enabled: false } },
   include: ["**/*.ts"],
   exclude: [],
 }), "jcode", { indexPath });

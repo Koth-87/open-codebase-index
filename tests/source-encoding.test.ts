@@ -6,6 +6,7 @@ import { parseConfig } from "../src/config/schema.js";
 import { Indexer, type IndexStats } from "../src/indexer/index.js";
 import { Database } from "../src/native/index.js";
 import { implementationLookupForIndexer } from "../src/tools/operations.js";
+import { RecoveryHarness } from "./fixtures/recovery-harness.js";
 
 const accepted = {
   "plain.py": "plain_marker",
@@ -155,6 +156,38 @@ function rows() {
 function preparation(stats: IndexStats) {
   return stats.diagnostics!.preparation;
 }
+
+it("rejects saved embedding inputs after a raw-byte recoding and regenerates them on refresh", async () => {
+  const recovery = new RecoveryHarness();
+  const { projectA, projectB } = recovery;
+  const file = "src/alpha.ts";
+  const text = 'export function pendingEncodingCanary() { return "same decoded text"; }\r\n';
+  try {
+    await recovery.index(projectB, "global");
+    const sibling = recovery.catalogChunkFiles(projectB, "global");
+    recovery.write(projectA, file, utf16Bom(text, "le"));
+    recovery.failEmbedding = input => input.includes("pendingEncodingCanary");
+    expect((await recovery.index(projectA, "global")).failedChunks).toBe(1);
+    recovery.failEmbedding = null;
+    recovery.write(projectA, file, utf8Bom(text));
+
+    const providerCalls = vi.mocked(fetch).mock.calls.length;
+    await recovery.run(projectA, "global", async (indexer) => {
+      await expect(indexer.retryFailedBatches()).rejects.toThrow(/source or catalog changed/);
+    });
+    expect(vi.mocked(fetch).mock.calls).toHaveLength(providerCalls);
+    expect(recovery.catalogChunkFiles(projectA, "global")).toEqual([]);
+
+    const refresh = await recovery.attempt(projectA, "global");
+    expect(refresh.error).toBeUndefined();
+    expect(refresh.stats?.failedChunks).toBe(0);
+    expect(refresh.embedded).toBe(1);
+    expect(recovery.catalogChunkFiles(projectA, "global")).toEqual(["alpha.ts"]);
+    expect(recovery.catalogChunkFiles(projectB, "global")).toEqual(sibling);
+  } finally {
+    recovery.dispose();
+  }
+});
 
 it("omits unsupported source encodings consistently in dry runs and indexes", async () => {
   const dry = await use(index => index.dryRunCost({ diagnostics: true }));

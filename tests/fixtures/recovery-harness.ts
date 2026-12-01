@@ -35,6 +35,7 @@ export interface RunOptions {
   include?: string[];
   additionalInclude?: string[];
   mode?: Mode;
+  model?: string;
 }
 
 export class RecoveryHarness {
@@ -97,7 +98,7 @@ export class RecoveryHarness {
     return parseConfig({
       scope,
       embeddingProvider: "custom",
-      customProvider: { baseUrl: "http://localhost:11434/v1", model: MODEL, dimensions: 8, concurrency: 1, requestIntervalMs: 0 },
+      customProvider: { baseUrl: "http://localhost:11434/v1", model: options.model ?? MODEL, dimensions: 8, concurrency: 1, requestIntervalMs: 0 },
       indexing: {
         mode: options.mode ?? "hybrid",
         watchFiles: false, requireProjectMarker: false, autoGc: false, retries: 0, gitBlame: { enabled: false },
@@ -191,7 +192,7 @@ export class RecoveryHarness {
   }
 
   /** Run one index in a child process killed without cleanup before a matching metadata write. */
-  killWorker(project: string, scope: Scope, keyPrefix: string, mode: Mode = "hybrid", afterVectorSave = false): Promise<{ code: number | null; output: string }> {
+  killWorker(project: string, scope: Scope, keyPrefix: string, mode: Mode = "hybrid", afterVectorSave = false, onVectorSave = false): Promise<{ code: number | null; output: string }> {
     const worker = fileURLToPath(new URL("./recovery-crash-worker.ts", import.meta.url));
     return new Promise((resolve) => {
       let output = "";
@@ -201,6 +202,7 @@ export class RecoveryHarness {
           ...process.env, TEST_PROJECT_ROOT: project, TEST_INDEX_PATH: this.indexPath, TEST_MODEL: MODEL,
           TEST_SCOPE: scope, TEST_MODE: mode, TEST_CRASH_ON_SET_PREFIX: keyPrefix,
           TEST_CRASH_AFTER_VECTOR_SAVE: afterVectorSave ? "1" : "0",
+          TEST_CRASH_ON_VECTOR_SAVE: onVectorSave ? "1" : "0",
         },
         stdio: ["ignore", "pipe", "pipe", "ipc"],
       });

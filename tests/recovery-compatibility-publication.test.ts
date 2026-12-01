@@ -25,6 +25,9 @@ describe("compatibility record publication recovery", () => {
 
   async function expectResumesWithoutRebuild(scope: Scope, label: string, mode: Mode = "hybrid"): Promise<void> {
     const interrupted = h.meta();
+    // The catalog commit preceded the interruption: assert it before any replay.
+    expect(h.catalogChunkFiles(h.projectA, scope)).toEqual(["alpha.ts"]);
+    if (mode === "structural") expect(interrupted["index.structuralGeneration"]).toBeDefined();
     const next = await h.attempt(h.projectA, scope, { mode });
     console.info(`[compat ${label}] persisted`, JSON.stringify({
       version: interrupted["index.version"] ?? null,
@@ -91,6 +94,35 @@ describe("compatibility record publication recovery", () => {
     },
     60_000,
   );
+  it.each<[Scope]>([["project"], ["global"]])(
+    "%s scope: a declaration-only store adopts a changed embedding model without a rebuild",
+    async (scope) => {
+      if (scope === "project") h.useProjectOwnedIndex();
+      // Killed after the empty-store declaration committed, before any artifact.
+      const exit = await h.killWorker(h.projectA, scope, "", "hybrid", false, true);
+      expect(exit.output).toContain("crashing-on-vector-save");
+      expect(exit.code).not.toBe(0);
+      const interrupted = h.meta();
+      expect(interrupted).toMatchObject({ "index.version": "1", "index.embeddingModel": MODEL });
+      expect(h.catalogChunkFiles(h.projectA, scope)).toEqual([]);
+
+      const next = await h.attempt(h.projectA, scope, { model: "recovery-fixture-model-2" });
+      console.info(`[compat ${scope}-declaration-model-change]`, next.error ?? "ok", "embedded", next.embedded);
+      expect(next.error).toBeUndefined();
+      expect(next.embedded).toBe(1);
+      expect(h.meta()["index.embeddingModel"]).toBe("recovery-fixture-model-2");
+      expect(await h.searchNames(h.projectA, scope, "alphaOne", { model: "recovery-fixture-model-2" })).toContain("alphaOne");
+    },
+    60_000,
+  );
+
+  it("a store holding data still rejects a changed embedding model", async () => {
+    h.useProjectOwnedIndex();
+    await h.index(h.projectA, "project");
+    const next = await h.attempt(h.projectA, "project", { model: "recovery-fixture-model-2" });
+    expect(next.error).toContain("Model mismatch");
+    expect(next.embedded).toBe(0);
+  });
   async function killFresh(scope: Scope, mode: Mode = "hybrid"): Promise<void> {
     const exit = await h.killWorker(h.projectA, scope, "index.parser.", mode);
     expect(exit.output).toContain("crashing-on-set index.parser.");

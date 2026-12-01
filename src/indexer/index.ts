@@ -4645,6 +4645,12 @@ export class Indexer {
       return { compatible: true };
     }
 
+    // A record over an empty store describes no vectors: the next index adopts the
+    // current provider. Cached embeddings are keyed by contract, so none are reused.
+    if (!this.hasStoredIndexData()) {
+      return { compatible: true };
+    }
+
     const currentProvider = provider.provider;
     const currentModel = provider.modelInfo.model;
     const currentDimensions = provider.modelInfo.dimensions;
@@ -5542,12 +5548,12 @@ export class Indexer {
     });
     let writeTransactionActive = false;
 
-    if (!isStructural && !database.getMetadata("index.version") && !this.hasStoredIndexData()
-      && !this.hasProjectForceReembedPending()) {
-      // A fresh or cleared store: declare its format before any artifact is written.
-      // Vector and keyword files are saved ahead of the catalog commit; if that commit
-      // is interrupted, leftovers without a record read as path-storage v1, 0D
-      // vectors, or a legacy strategy. The record is truthful for the empty store.
+    if (!isStructural && !this.hasStoredIndexData() && !this.hasProjectForceReembedPending()) {
+      // A fresh, cleared, or declaration-only store: declare its format before any
+      // artifact is written. Vector and keyword files are saved ahead of the catalog
+      // commit; if that commit is interrupted, leftovers without a record read as
+      // path-storage v1, 0D vectors, or a legacy strategy. The record is truthful
+      // for the empty store, and replaces any record that described no data.
       database.beginWriteTransaction();
       try {
         this.saveCompatibilityRecord(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));

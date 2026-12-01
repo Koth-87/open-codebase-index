@@ -101,6 +101,11 @@ describe("preparation failures during forced recovery", () => {
     expect(forced.error).toBeUndefined();
     expect(forced.stats?.parseFailures.join("\n")).toContain("[PARSER_UNAVAILABLE]");
     expect(h.catalogChunkFiles(h.projectA, "global")).toEqual(["alpha.ts"]);
+    // Immediately after the failed run: the migration is reported complete for the
+    // preparable files, and the omitted PDF carries no proof, so it stays eligible.
+    expect(h.meta()[h.keys(h.projectA).pending]).toBeUndefined();
+    expect(h.meta()[h.keys(h.projectA).strategy]).toBe("3");
+    expect(h.fileProofNames()).not.toContain("guide.pdf");
 
     pdfControl.parserUnavailable = false;
     const next = await h.attempt(h.projectA, "global", PDF);
@@ -143,6 +148,7 @@ describe("preparation failures during forced recovery", () => {
     report("read-forced", forced.stats, { embedded: forced.embedded });
     expect(forced.error).toBeUndefined();
     expect(forced.stats?.parseFailures.join("\n")).toContain("EBUSY");
+    expect(h.meta()[h.keys(h.projectA).pending]).toBeUndefined();
     expect(h.fileProofNames()).not.toContain("guide.pdf");
     expect(h.catalogChunkFiles(h.projectA, "global")).toEqual(["alpha.ts"]);
 

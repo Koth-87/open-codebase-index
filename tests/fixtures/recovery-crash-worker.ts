@@ -4,6 +4,7 @@
 //   TEST_CRASH_ON_SET_PREFIX  metadata key prefix (alternative to the exact key)
 //   TEST_SCOPE                "global" (default) or "project"
 //   TEST_MODE                 "hybrid" (default) or "structural"
+//   TEST_CRASH_ON_VECTOR_SAVE "1": terminate before the first vector-store save
 import { createHash } from "node:crypto";
 import { writeSync } from "node:fs";
 
@@ -14,11 +15,11 @@ import { Database, VectorStore } from "../../src/native/index.js";
 const projectRoot = process.env.TEST_PROJECT_ROOT;
 const indexPath = process.env.TEST_INDEX_PATH;
 const model = process.env.TEST_MODEL;
-const crashKey = process.env.TEST_CRASH_ON_SET;
-const crashPrefix = process.env.TEST_CRASH_ON_SET_PREFIX;
+const crashKey = process.env.TEST_CRASH_ON_SET || undefined;
+const crashPrefix = process.env.TEST_CRASH_ON_SET_PREFIX || undefined;
 const scope = process.env.TEST_SCOPE === "project" ? "project" : "global";
 const mode = process.env.TEST_MODE === "structural" ? "structural" : "hybrid";
-if (!projectRoot || !indexPath || !model || (!crashKey && !crashPrefix)) {
+if (!projectRoot || !indexPath || !model || (!crashKey && !crashPrefix && process.env.TEST_CRASH_ON_VECTOR_SAVE !== "1")) {
   throw new Error("recovery crash worker environment is incomplete");
 }
 
@@ -41,6 +42,12 @@ const afterVectorSave = process.env.TEST_CRASH_AFTER_VECTOR_SAVE === "1";
 let vectorsSaved = false;
 const originalSave = VectorStore.prototype.save;
 VectorStore.prototype.save = function trackSave(this: VectorStore): void {
+  if (process.env.TEST_CRASH_ON_VECTOR_SAVE === "1") {
+    writeSync(1, "crashing-on-vector-save\n");
+    process.kill(process.pid, "SIGKILL");
+    const until = Date.now() + 10_000;
+    while (Date.now() < until) { /* wait for the kill */ }
+  }
   originalSave.call(this);
   vectorsSaved = true;
 };

@@ -5649,6 +5649,12 @@ export class Indexer {
             stats.parseFailures.push(`${descriptor.storedPath}: ${getErrorMessage(error)}`);
           },
           (descriptor, error) => {
+            // A parser that could not load or release resources says nothing about
+            // the file. Drop its proof, as for a read failure, so the next run
+            // retries it; deterministic failures keep the proof until bytes change.
+            if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
+              currentFileHashes.delete(descriptor.storedPath);
+            }
             const diagnostic = error instanceof PdfExtractionError
               ? `[${error.details.code}] ${error.message}`
               : getErrorMessage(error);

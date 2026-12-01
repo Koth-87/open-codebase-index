@@ -33,6 +33,7 @@ export function source(symbols: string[]): string {
 export interface RunOptions {
   exclude?: string[];
   include?: string[];
+  additionalInclude?: string[];
   mode?: Mode;
 }
 
@@ -48,12 +49,17 @@ export class RecoveryHarness {
     return this.structuralStore ? path.join(this.indexPath, "structural") : this.indexPath;
   }
   readonly inputs: string[] = [];
+  /** Fail embedding requests containing a matching input. */
+  failEmbedding: ((text: string) => boolean) | null = null;
 
   constructor() {
     this.write(this.projectA, "src/alpha.ts", source(["alphaOne", "alphaTwo"]));
     this.write(this.projectB, "src/beta.ts", source(["betaOne", "betaTwo"]));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      if (this.failEmbedding && input.some(this.failEmbedding)) {
+        return Response.json({ error: "recovery-fixture embedding failure" }, { status: 500 });
+      }
       this.inputs.push(...input);
       return Response.json({ data: input.map((text) => ({ embedding: vectorFor(text) })), usage: { total_tokens: input.length } });
     });
@@ -97,6 +103,7 @@ export class RecoveryHarness {
         watchFiles: false, requireProjectMarker: false, autoGc: false, retries: 0, gitBlame: { enabled: false },
       },
       include: options.include ?? ["**/*.ts"],
+      ...(options.additionalInclude ? { additionalInclude: options.additionalInclude } : {}),
       exclude: options.exclude ?? [],
     });
   }
@@ -162,7 +169,7 @@ export class RecoveryHarness {
     return this.withDb((db) => db.prepare(
       `SELECT DISTINCT c.file_path AS file FROM branch_chunks b JOIN chunks c ON c.chunk_id = b.chunk_id
        WHERE b.branch LIKE ? ORDER BY file`,
-    ).all(scope === "global" ? `${this.hashOf(project)}:%` : "%").map(({ file }) => path.basename(String(file))));
+    ).all(scope === "global" ? `${this.hashOf(project)}:%` : "%").map(({ file }) => path.basename(String(file))).sort());
   }
 
   /** File names with a persisted file proof in any runtime file-hash cache. */

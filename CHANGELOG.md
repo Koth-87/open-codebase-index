@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A project can register its own catalog in a shared index even if another project already indexed its primary source files as a knowledge base. A sibling's file cache no longer spuriously requires an embedding-strategy rebuild.
 - **Auxiliary config watcher recovery**: Deliver confirmed external config deletions after switching to polling, even when the project's source ignore file is temporarily unreadable.
 - **Evaluation sweeps**: Preserve fixed search overrides on axes that are not swept.
 - **Call paths**: Report only chains supported by resolved calls in the branch call graph. Unresolved call sites remain available as direct evidence.

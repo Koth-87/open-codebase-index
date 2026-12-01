@@ -91,6 +91,61 @@ describe("persisted embedding reuse identity", () => {
     }
   }
 
+  it("registers a global catalog when its primary sources were already indexed as a sibling's KB", async () => {
+    const sibling = path.join(temp, "sibling");
+    const newProject = path.join(temp, "new-project");
+    const sharedPath = path.join(newProject, "probe.py");
+    const storePath = path.join(temp, "global-store");
+    fs.mkdirSync(sibling);
+    fs.mkdirSync(newProject);
+    fs.writeFileSync(path.join(sibling, "private.py"), "def sibling_private():\n    return 42\n");
+    fs.writeFileSync(sharedPath, source);
+    const globalIndexer = (root: string, knowledgeBases: string[]) => new Indexer(root, parseConfig({
+      scope: "global",
+      knowledgeBases,
+      embeddingProvider: "custom",
+      customProvider: { baseUrl, model: "identity-test", dimensions: 2 },
+      indexing: { watchFiles: false, autoGc: false, retries: 0, retryDelayMs: 1 },
+    }), "opencode", { indexPath: storePath });
+    const a = globalIndexer(sibling, [newProject]);
+    const b = globalIndexer(newProject, []);
+    const catalog = () => {
+      const db = Database.openReadOnly(path.join(storePath, "codebase.db"));
+      try {
+        return {
+          shared: db.getChunksByFile(fs.realpathSync.native(sharedPath)).map(chunk => chunk.chunkId),
+          members: Object.fromEntries(db.getAllBranches().map(key => [key, db.getBranchChunkIds(key).sort()])),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    try {
+      expect((await a.index()).failedChunks).toBe(0);
+      const before = catalog();
+      expect(before.shared).toHaveLength(1);
+      const [aKey] = Object.keys(before.members);
+      expect(Object.keys(before.members)).toEqual([aKey]);
+      expect(before.members[aKey]).toHaveLength(2);
+      const status = await b.getStatus();
+      expect(status.branchReadiness?.state).toBe("missing");
+      expect(status.compatibility?.compatible).toBe(true);
+
+      inputs.length = 0;
+      expect((await b.index()).failedChunks).toBe(0);
+      expect(inputs).toEqual([]);
+      const after = catalog();
+      expect(after.shared).toEqual(before.shared);
+      expect(after.members[aKey]).toEqual(before.members[aKey]);
+      const foreignToA = Object.entries(after.members).filter(([key]) => key !== aKey);
+      expect(foreignToA.map(([, ids]) => ids)).toEqual([before.shared]);
+      expect((await b.getStatus()).branchReadiness?.state).toBe("ready");
+      expect((await b.getIndexFreshness()).current).toBe(true);
+    } finally {
+      await Promise.all([a.close(), b.close()]);
+    }
+  });
+
   describe("purpose hints", () => {
     const mixed = "def hash_value(value: int) -> int:\n    return value";
     const fixtures = {

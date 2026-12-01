@@ -2101,16 +2101,20 @@ export class Indexer {
       return false;
     }
 
-    // A KB can belong to many projects. Only a project-local path or an
-    // owned catalog establishes that this project has data to migrate.
-    if (Array.from(this.fileHashCache.keys()).some((filePath) => this.isFileInProjectRoot(filePath))) {
+    const projectPrefix = `${this.projectIdentityHash}:`;
+    // Hybrid v3 caches `sourceHash:catalogSelection[:parserPolicy]` even at a
+    // checkpoint. A sibling can write that entry for a file under our root.
+    // Only legacy hash-only evidence or an owned catalog can establish ownership.
+    if (Array.from(this.fileHashCache).some(([filePath, proof]) =>
+      this.isFileInProjectRoot(filePath) && !/^[0-9a-f]{16}:[0-9a-f]{16}(?::|$)/.test(proof))) {
       return true;
     }
 
     for (const batch of this.loadSerializedFailedBatches()) {
       if (batch.chunks.some((chunk) => {
         const filePath = getPendingChunkFilePath(chunk);
-        return filePath !== null && this.isFileInProjectRoot(filePath);
+        const owner = pendingCatalog(chunk);
+        return (!owner || owner.startsWith(projectPrefix)) && filePath !== null && this.isFileInProjectRoot(filePath);
       })) {
         return true;
       }
@@ -2120,7 +2124,8 @@ export class Indexer {
       return false;
     }
 
-    if (this.database.getAllBranches().filter((key) => key.startsWith(`${this.projectIdentityHash}:`)).some((branchKey) => {
+    const branches = this.database.getAllBranches();
+    if (branches.filter((key) => key.startsWith(projectPrefix)).some((branchKey) => {
       const branchChunkIds = this.database!.getBranchChunkIds(branchKey);
       if (branchChunkIds.length > 0) {
         return true;
@@ -2131,7 +2136,7 @@ export class Indexer {
       return true;
     }
 
-    const hasAnyBranchRows = this.database.getAllBranches().some((branchKey) => {
+    const hasAnyBranchRows = branches.some((branchKey) => {
       const branchChunkIds = this.database!.getBranchChunkIds(branchKey);
       if (branchChunkIds.length > 0) {
         return true;

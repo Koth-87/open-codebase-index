@@ -7,11 +7,34 @@ import type {
   CommunityCouplingData,
   CommunityData,
   DatabaseStats,
-  PathHopData,
   ReachabilityData,
   SymbolData,
 } from "./types.js";
 import { native } from "./binding.js";
+
+export interface EnrolledState {
+  proof: string;
+  fence?: string;
+}
+
+export interface EnrolledFileRow {
+  canonicalPath: string;
+  sourceSha256?: string;
+  evidence: string;
+}
+
+export interface EnrolledAttemptRow {
+  canonicalPath: string;
+  sourceSha256: string;
+  chunkId: string;
+  evidence: string;
+}
+
+export interface EnrolledScopeRows {
+  branch?: string;
+  files: EnrolledFileRow[];
+  attempts: EnrolledAttemptRow[];
+}
 
 export class Database {
   private inner: any;
@@ -30,6 +53,62 @@ export class Database {
 
   static openReadOnly(dbPath: string): Database {
     return Database.fromNative(native.Database.openReadOnly(dbPath));
+  }
+
+  static createEnrolled(dbPath: string): Database {
+    return Database.fromNative(native.Database.createEnrolled(dbPath));
+  }
+
+  static openEnrolled(dbPath: string, readOnly: boolean): Database {
+    return Database.fromNative(native.Database.openEnrolled(dbPath, readOnly));
+  }
+
+  enrolledState(): EnrolledState {
+    return this.inner.enrolledState();
+  }
+
+  transitionEnrolled(before: EnrolledState, after: EnrolledState): void {
+    if (!this.inner.transitionEnrolled(before, after)) throw new Error("Enrolled publication changed");
+  }
+
+  enrolledScope(project: string, catalog: string): EnrolledScopeRows {
+    return this.inner.enrolledScope(project, catalog);
+  }
+
+  replaceEnrolledScope(project: string, catalog: string, scope: EnrolledScopeRows): void {
+    this.inner.replaceEnrolledScope(project, catalog, scope);
+  }
+
+  enrolledSiblingAttempts(project: string, catalog: string, id: string): string[] {
+    return this.inner.enrolledSiblingAttempts(project, catalog, id);
+  }
+
+  enrolledSlot(id: string): string | undefined {
+    return this.inner.enrolledSlot(id) ?? undefined;
+  }
+
+  insertEnrolledSlot(id: string, evidence: string): void {
+    this.inner.insertEnrolledSlot(id, evidence);
+  }
+
+  collectibleEnrolledSlots(): string[] {
+    return this.inner.collectibleEnrolledSlots();
+  }
+
+  saveEnrolledCheckpoint(epoch: string, canonicalPath: string, evidence: string): void {
+    this.inner.saveEnrolledCheckpoint(epoch, canonicalPath, evidence);
+  }
+
+  readEnrolledCheckpoint(epoch: string, canonicalPath: string): string | undefined {
+    return this.inner.readEnrolledCheckpoint(epoch, canonicalPath) ?? undefined;
+  }
+
+  clearEnrolledCheckpoints(): void {
+    this.inner.clearEnrolledCheckpoints();
+  }
+
+  hasEnrolledModelEvidence(): boolean {
+    return this.inner.hasEnrolledModelEvidence();
   }
 
   static createEmptyReadOnly(): Database {
@@ -82,6 +161,11 @@ export class Database {
   getEmbedding(contentHash: string): Buffer | null {
     this.throwIfClosed();
     return this.inner.getEmbedding(contentHash) ?? null;
+  }
+
+  getEmbeddingTextsForFile(filePath: string): Record<string, string | undefined> {
+    this.throwIfClosed();
+    return this.inner.getEmbeddingTextsForFile(filePath);
   }
 
   upsertEmbedding(
@@ -264,6 +348,11 @@ export class Database {
     return this.inner.hasChunksOrSymbols();
   }
 
+  hasBranchChunks(): boolean {
+    this.throwIfClosed();
+    return this.inner.hasBranchChunks();
+  }
+
   getChunkCount(): number {
     this.throwIfClosed();
     return this.inner.getChunkCount();
@@ -363,16 +452,6 @@ export class Database {
   resolveCallEdge(edgeId: string, toSymbolId: string): void {
     this.throwIfClosed();
     this.inner.resolveCallEdge(edgeId, toSymbolId);
-  }
-
-  findShortestPath(
-    fromName: string,
-    toName: string,
-    branch: string,
-    maxDepth?: number
-  ): PathHopData[] {
-    this.throwIfClosed();
-    return this.inner.findShortestPath(fromName, toName, branch, maxDepth ?? null);
   }
 
   addSymbolsToBranch(branch: string, symbolIds: string[]): void {

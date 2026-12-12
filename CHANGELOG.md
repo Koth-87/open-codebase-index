@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Explicit context evaluation**: Use live exact-symbol directory and file-type matching. A strict directory alias no longer earns a hit, and a matching compound suffix counts without filter recovery. Branch filtering and opt-in recovery are unchanged.
 - A project can register its own catalog in a shared index even if another project already indexed its primary source files as a knowledge base. A sibling's file cache no longer spuriously requires an embedding-strategy rebuild.
 - **Interrupted embedding strategy publication**: Publish the embedding strategy, and complete a pending project re-embed, in the SQLite transaction that commits the hybrid catalog. An interruption after that commit no longer leaves current vectors reported as a legacy strategy that only a forced re-embed could clear. A forced global recovery of a project with no embeddable chunks now completes its re-embed instead of keeping the pending marker.
 - **Interrupted first index**: Commit the index compatibility record (format, path storage, embedding provider, model, dimensions, contract) with the hybrid catalog, and declare it on a fresh or cleared store before vectors are written. An interruption no longer leaves a new store reported as checkout-absolute path storage or 0D vectors that only a forced rebuild could clear. A store whose record describes no stored data adopts a changed embedding provider or model instead of requiring a forced rebuild.
@@ -42,6 +43,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Normal incremental indexing revisits previously cached source files once to apply strict decoding; unchanged embedding inputs remain eligible for reuse. Run indexing before retrying embedding batches saved under the old decoding policy. No force rebuild is required for this change.
 - Existing hybrid indexes use the old cache identity and need re-embedding. To retain a rollback path, build the new index at a separate location before switching clients. Structural indexes do not need re-embedding. Do not run different versions or incompatible embedding configurations against the same shared store.
 - Manual embedding retry refuses unverifiable saved prompts rather than submitting them. Reindex from current source with a compatible configuration. If a pre-upgrade global clear was interrupted, finish recovery with the originating version and settings before upgrading; the new version leaves its recovery marker intact.
+
+## [0.41.0] - 2026-12-10
+
+### Upgrade notes
+
+- **Isolated Linux x64 storage**: Routing and schema-10 enrollment are separate opt-ins. Enroll a new, empty service-owned directory; the service does not migrate a schema-9 store in place. Keep the original schema-9 store and a verified backup for rollback. See [setup and rollback](docs/isolated-linux-mcp.md).
+- **OpenCode SDK types**: The packages now ship the SDK declarations needed for OpenCode compatibility, not the SDK runtime. Integrations that use the SDK directly should declare it themselves.
+
+### Added
+
+- Opt-in Linux x64 isolated service and MCP stdio relay for catalog status, incremental indexing, and scoped search across Linux UIDs. Standalone commands keep their existing behavior.
+- Route `ocbi` and `cbi` catalog status, ordinary indexing, and scoped search to an explicitly selected Linux x64 isolated service without loading local configuration or falling back to a local index.
+- Opt-in native Pi and omp tools for the same three isolated operations, with fixed project binding and no local indexing or watching. An omp MCP-only launch can leave the native extension installed without enabling its tools or hooks.
+- Isolated status keeps `indexed` and `branchReadiness`; an unreadable catalog or an unavailable search embedding provider returns an error. Incomplete incremental indexing is reported with counts on all three routed surfaces.
+- Opt-in schema-10 stores for the isolated Linux service keep project- and branch-owned retries and raw-byte selection evidence in SQLite. Interrupted hybrid publication returns only verified results or an error; standalone stores remain schema 9. Enrolled routes select PDFs regardless of extension case and log the loaded revision and safe next action when refusing an incompatible write contract.
+
+### Changed
+
+- **Dependencies**: Update `unicode-case-folding` to 2.1.0 with Unicode 18.0.0 mappings and bundled license notices, and resolve `ignore` at 7.0.17. Development tooling updates include NAPI CLI 3.11.1, Node types 22.20.7, Vitest and its coverage provider 5.1.2, typescript-eslint 8.74.0, ESLint 10.16.0, and Rollup 4.69.3.
+- **Indexing, watchers, evaluation, and OpenCode internals**: Share indexer metadata ownership, reset and branch-selection logic, file-discovery inputs, watcher traversal, evaluation dispatch and baseline reporting, and v1/v2 OpenCode session setup. Remove the superseded name-based call-path traversal.
+- **Documentation and validation**: Correct OpenCode entry point and JavaScript migration guidance and document the decision to retain MIT. Share branch-catalog crash fixtures, reuse the native addon and built CLI for Linux CI coverage, and run Release Drafter on pushes to `main` or manual dispatch rather than pull requests.
+
+### Fixed
+
+- **Function search filter**: Include TypeScript function declarations and Python free functions in code search and similarity search without rebuilding existing indexes. Preserve normal ranking; add a named TypeScript expression alongside its enclosing export only when indexed syntax proves they are distinct despite sharing a name and range and the result limit leaves a whole slot. Recover split export continuations whose opening window was dropped when the original parser input can be authenticated. Missing, stale, or oversized live source can still be recovered from hash-verified retained evidence, subject to the replay budget; ambiguous openings require exact parser input. Function-filtered live source and snippets are read only from regular files, up to 8 MiB.
+- **Function search ranking**: Keep duplicate export/expression representations from replacing unrelated hits in identifier lookups, source-intent symbol fallback, and source-intent search with deterministic reranking disabled. Both tiered lookup and fallback defer a same-range symbol-only partner until a whole slot is available when both symbols match the exact parser input.
+- **Deleted-source function recovery**: Spend similarity replay only on candidates that meet the final score cutoff and search scope. Give eligible indexed snapshots a bounded first pass before resuming more expensive proofs, with separate bounds for pending memory and replay work. Within each snapshot, try legacy forward/reverse combinations before additional distinct orders of retained same-line statements.
+- **Native function replay**: Validate replay receivers before accessing native state and reject nested calls on the same replay instance without disturbing its in-flight work.
+- **Linux isolated service**: Check native peer socket identities, retain descriptor ownership across failed Node-API initialization, and avoid leaking native property metadata on each accepted connection. Listener paths must be primitive strings.
+- **Enrolled publication**: Never stage or settle a vector the native store cannot score, including a provider zero or a value lost to its 16-bit quantization, and keep the failure on that project's retry evidence. Serve definition snippets from published chunk text rather than live files. When recovering a stopped writer's lease, remove only that verified owner's own temporary files and sidecars.
+- **Enrolled read diagnostics**: Name a read that crossed a different verified publication, with the affected publication and a retry action, while the routed response stays the existing sanitized unavailability error.
+- **Enrolled service audit**: Restrict failure diagnostics to fixed reason/action text and validated publication identifiers; omit provider configuration and exception details.
+- **Dependency security**: Pack the MCP server privately and ship only the exact OpenCode SDK declarations required for plugin compatibility. Standalone npm consumers no longer install either SDK runtime or `cross-spawn`; this does not change dependencies owned by a co-installed OpenCode host. Development resolves patched `cross-spawn` 7.1.1 and `minimatch` 11.0.10.
+- **PDF indexing**: Retry unchanged PDFs on the next indexing run after a temporary parser failure.
+- **Native watcher fallback lifecycle**: Wait for the replacement to cover the project, cancel pending readiness on stop, and drain the old start's fallback cleanup without touching a restart.
+- **Chokidar polling recovery**: Report full-source replacement setup failures through readiness, drain failed watchers on stop, and allow an independent restart.
+- **Explicit context evaluation**: Match live exact-symbol spelling and strict misses without changing evaluation branch scope or opt-in filter recovery.
+- **Auxiliary config watcher recovery**: Deliver confirmed external config deletions after switching to polling, even when the project's source ignore file is temporarily unreadable.
+- **Evaluation sweeps**: Preserve fixed search overrides on axes that are not swept.
+- **Call paths**: Report only chains supported by resolved calls in the branch call graph. Unresolved call sites remain available as direct evidence.
+- **Evaluation CI**: Enforce retrieval budgets on ready structural indexes without embeddings, and report empty or unusable active branch catalogs before evaluation.
+- **Hybrid index model changes**: Allow ordinary indexing to adopt a different model from the same provider when the entire store is empty. If existing data in any project or branch blocks the change, retain it without running startup garbage collection.
+- **Hybrid index crash recovery**: Publish compatibility metadata with the branch catalog so committed project and shared global indexes reopen without rebuilding.
+- **Scoped embedding rebuilds**: Publish a completed project's embedding strategy and retire its pending marker with the rebuilt catalog, so an older shared strategy cannot block reopening after an interruption.
 
 ## [0.40.2] - 2026-11-25
 
@@ -1241,7 +1286,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - File watcher for automatic re-indexing
 - OpenCode tools: `codebase_search`, `index_codebase`, `index_status`, `index_health_check`
 
-[Unreleased]: https://github.com/Helweg/open-codebase-index/compare/v0.40.2...HEAD
+[Unreleased]: https://github.com/Helweg/open-codebase-index/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/Helweg/open-codebase-index/compare/v0.40.2...v0.41.0
 [0.40.2]: https://github.com/Helweg/open-codebase-index/compare/v0.40.1...v0.40.2
 [0.40.1]: https://github.com/Helweg/open-codebase-index/compare/v0.40.0...v0.40.1
 [0.40.0]: https://github.com/Helweg/open-codebase-index/compare/v0.39.0...v0.40.0

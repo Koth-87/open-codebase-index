@@ -4,6 +4,7 @@ use std::path::Path;
 use thiserror::Error;
 
 mod call_graph;
+pub mod enrolled;
 pub use call_graph::*;
 mod shared_calls;
 pub use shared_calls::{replace_branch_call_sets, BranchCallSet, BranchCallSite};
@@ -90,11 +91,6 @@ pub fn init_db(db_path: &Path) -> DbResult<Connection> {
 
     let conn = Connection::open(db_path)?;
 
-    // Enable WAL mode for better concurrent read performance
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys = ON;",
-    )?;
-
     let current_version: i32 = conn
         .query_row(
             "SELECT value FROM metadata WHERE key = 'schema_version'",
@@ -105,6 +101,16 @@ pub fn init_db(db_path: &Path) -> DbResult<Connection> {
         .unwrap_or(None)
         .and_then(|v: String| v.parse().ok())
         .unwrap_or(0);
+
+    if current_version > SCHEMA_VERSION {
+        return Err(DbError::ReadOnlySchema(format!(
+            "found version {current_version}, expected no newer than {SCHEMA_VERSION}"
+        )));
+    }
+    // Enable WAL mode for better concurrent read performance
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys = ON;",
+    )?;
 
     if current_version < SCHEMA_VERSION {
         migrate_schema(&conn, current_version)?;
@@ -459,6 +465,18 @@ pub fn get_embedding(conn: &Connection, content_hash: &str) -> DbResult<Option<V
         )
         .optional()?;
     Ok(result)
+}
+
+pub fn get_embedding_texts_for_file(
+    conn: &Connection,
+    file_path: &str,
+) -> DbResult<std::collections::HashMap<String, String>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT content_hash, chunk_text FROM embeddings WHERE content_hash IN \
+         (SELECT content_hash FROM chunks WHERE file_path = ?)",
+    )?;
+    let rows = statement.query_map([file_path], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Insert or update an embedding
@@ -1302,6 +1320,14 @@ pub fn has_chunks_or_symbols(conn: &Connection) -> DbResult<bool> {
         [],
         |row| row.get(0),
     )?)
+}
+
+pub fn has_branch_chunks(conn: &Connection) -> DbResult<bool> {
+    Ok(
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM branch_chunks)", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 pub fn get_chunk_count(conn: &Connection) -> DbResult<u64> {
@@ -2261,111 +2287,6 @@ mod tests {
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].id, spelling[0].id);
         assert!(!other[0].is_resolved);
-    }
-
-    #[test]
-    fn test_shortest_path_uses_each_source_language_for_name_matching() {
-        let (_temp_dir, mut conn) = setup_test_db();
-        let symbols = vec![
-            call_graph_symbol("swift_start_lower", "start", "swift"),
-            call_graph_symbol("swift_start_upper", "Start", "swift"),
-            call_graph_symbol("swift_target_lower", "load", "swift"),
-            call_graph_symbol("swift_target_upper", "Load", "swift"),
-            call_graph_symbol("cpp_entry", "renderEntry", "cpp"),
-            call_graph_symbol("cpp_target_lower", "render", "cpp"),
-            call_graph_symbol("cpp_target_upper", "Render", "cpp"),
-            call_graph_symbol("php_entry", "PhpEntry", "php"),
-            call_graph_symbol("php_target", "Handle", "php"),
-            call_graph_symbol("swift_bridge_entry", "bridgeEntry", "swift"),
-            call_graph_symbol("php_bridge", "PhpBridge", "php"),
-            call_graph_symbol("php_bridge_target", "Finish", "php"),
-        ];
-        upsert_symbols_batch(&mut conn, &symbols).unwrap();
-        add_symbols_to_branch_batch(
-            &mut conn,
-            "main",
-            &symbols
-                .iter()
-                .map(|symbol| symbol.id.clone())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-
-        let edges = vec![
-            call_graph_edge(
-                "swift_lower_edge",
-                "swift_start_lower",
-                "load",
-                Some("swift_target_lower"),
-            ),
-            call_graph_edge(
-                "swift_upper_edge",
-                "swift_start_upper",
-                "Load",
-                Some("swift_target_upper"),
-            ),
-            call_graph_edge("cpp_edge", "cpp_entry", "render", None),
-            call_graph_edge("php_edge", "php_entry", "handle", None),
-            call_graph_edge(
-                "swift_bridge_edge",
-                "swift_bridge_entry",
-                "PhpBridge",
-                Some("php_bridge"),
-            ),
-            call_graph_edge("php_bridge_edge", "php_bridge", "finish", None),
-        ];
-        upsert_call_edges_batch(&mut conn, &edges).unwrap();
-
-        let swift_lower = find_shortest_path(&conn, "start", "load", "main", 10).unwrap();
-        assert_eq!(
-            swift_lower
-                .iter()
-                .map(|hop| hop.symbol_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["swift_start_lower", "swift_target_lower"]
-        );
-        let swift_upper = find_shortest_path(&conn, "Start", "Load", "main", 10).unwrap();
-        assert_eq!(
-            swift_upper
-                .iter()
-                .map(|hop| hop.symbol_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["swift_start_upper", "swift_target_upper"]
-        );
-        assert!(find_shortest_path(&conn, "start", "Load", "main", 10)
-            .unwrap()
-            .is_empty());
-
-        let cpp = find_shortest_path(&conn, "renderEntry", "render", "main", 10).unwrap();
-        assert_eq!(
-            cpp.iter()
-                .map(|hop| hop.symbol_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["cpp_entry", "cpp_target_lower"]
-        );
-        assert!(
-            find_shortest_path(&conn, "renderEntry", "Render", "main", 10)
-                .unwrap()
-                .is_empty()
-        );
-
-        let php = find_shortest_path(&conn, "phpentry", "HANDLE", "main", 10).unwrap();
-        assert_eq!(
-            php.iter()
-                .map(|hop| hop.symbol_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["php_entry", "php_target"]
-        );
-
-        let cross_language =
-            find_shortest_path(&conn, "bridgeEntry", "FINISH", "main", 10).unwrap();
-        assert_eq!(
-            cross_language
-                .iter()
-                .map(|hop| hop.symbol_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["swift_bridge_entry", "php_bridge", "php_bridge_target"]
-        );
     }
 
     #[test]

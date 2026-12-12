@@ -52,7 +52,13 @@ than replacing them.
 
 Representative dataset version `2.3.0` explicitly opts its existing filter-recovery query into `args.allowUnscopedRecovery: true`. Expected labels are unchanged. The request and dataset fingerprint differ from `2.2.1`; historical reports and baselines are not rewritten or directly interchangeable.
 
-Context-mode evaluation treats the packed context operation's selected evidence as authoritative, including an empty result on a strict explicit-symbol miss. It never fills that miss with a separate generic query search; evidence, route, recovery and token/candidate metadata remain aligned. Ordinary search mode still searches the supplied query directly. Context-mode evaluation currently exercises definition and conceptual retrieval only: it does not wire caller-aware `discoverTests` and therefore does not measure the production tool's linked test-discovery lane.
+Context-mode evaluation treats the packed context operation's selected evidence as authoritative. An explicit `args.symbol` uses live `codebase_context` exact matching on the evaluation index: spelling is case-sensitive except for PHP and Apex, and a miss stays on the definition route without conceptual fallback.
+
+Explicit-symbol directory and file-type filters use the live exact lookup's path matching: a directory filter matches the cited path without resolving directory aliases, and a file-type filter can match a compound suffix such as `fixture.ts`. Both filters are strict unless the request opts into recovery.
+
+Recovery never relaxes the branch constraint: `expected.branch` must match the current branch and opts into existing eval branch filtering; omitting it leaves retained branch catalogs eligible.
+
+Inferred symbols and ordinary search keep their existing retrieval paths. Context-mode evaluation does not wire caller-aware `discoverTests` and therefore does not measure the production tool's linked test-discovery lane.
 
 Version 2 golden queries can declare:
 
@@ -242,7 +248,9 @@ Default script (explicitly scoped to the smoke dataset):
 npx tsx src/cli.ts eval run --dataset benchmarks/golden/small.json --ci --budget benchmarks/budgets/default.json --against benchmarks/baselines/eval-baseline-summary.json
 ```
 
-CI mode fails fast when a reindex run produces no searchable vectors, and the command exits non-zero when configured thresholds regress beyond tolerance.
+CI mode checks readiness after indexing, with or without `--reindex`. A structural index can enforce budgets without embeddings when the active branch catalog is indexed and contains searchable chunks. An empty or unusable active catalog fails before retrieval and produces no evaluation artifacts, even if other branches have indexed chunks. Hybrid CI still requires searchable vectors in both single runs and sweeps.
+
+Ready indexes write the usual evaluation artifacts even when a budget fails. The command exits non-zero when configured thresholds regress beyond tolerance.
 
 ### CI integration in GitHub Actions
 

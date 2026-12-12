@@ -286,13 +286,14 @@ async function retrieveQuery(
         limit: 10,
         tokenBudget: DEFAULT_CONTEXT_PACK_TOKEN_BUDGET,
       }, {
-        lookup: (symbol, limit, scope) => indexer.search(symbol, limit, {
-          metadataOnly: true,
-          filterByBranch: !!query.expected.branch,
-          definitionIntent: true,
-          fileType: scope.fileType,
-          directory: scope.directory,
-        }),
+        lookup: (symbol, limit, scope, exactSymbol) =>
+          implementationLookupForIndexer(indexer, projectRoot, symbol, {
+            ...scope,
+            limit,
+            exactSymbol,
+            metadataOnly: true,
+            filterByBranch: !!query.expected.branch,
+          }),
         search: (searchQuery, limit, scope, _trace, searchOptions) => indexer.search(searchQuery, limit, {
           metadataOnly: true,
           filterByBranch: !!query.expected.branch,
@@ -382,7 +383,11 @@ export async function runEvaluation(options: EvalRunOptions): Promise<EvalRunRes
 
     if (options.ciMode) {
       const indexStatus = await indexer.getStatus();
-      if (!indexStatus.indexed || indexStatus.vectorCount === 0) {
+      if (effectiveConfig.indexing.mode === "structural") {
+        if (!indexStatus.indexed || (indexStatus.branchReadiness?.activeCatalogChunkCount ?? 0) <= 0) {
+          throw new Error("Evaluation structural index is not ready: the active branch catalog is empty or unusable.");
+        }
+      } else if (!indexStatus.indexed || indexStatus.vectorCount === 0) {
         const failedBatchDetails = indexStatus.failedBatchesCount > 0
           ? ` ${indexStatus.failedBatchesCount} embedding batch(es) failed; diagnostics: ${indexStatus.failedBatchesPath ?? "unavailable"}.`
           : "";

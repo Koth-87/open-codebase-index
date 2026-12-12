@@ -1,6 +1,6 @@
 use crate::{
     community, db, CallEdgeData, CentralityData, CommunityCouplingData, CommunityData,
-    CommunityRelationshipData, PathHopData, ReachabilityData, SymbolData,
+    CommunityRelationshipData, ReachabilityData, SymbolData,
 };
 use napi::bindgen_prelude::{Buffer, Error, Result};
 use napi_derive::napi;
@@ -106,6 +106,125 @@ impl Database {
     }
 
     #[napi(factory)]
+    pub fn create_enrolled(db_path: String) -> Result<Self> {
+        let conn = db::enrolled::create(std::path::Path::new(&db_path))
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(Self::from_connection(
+            conn,
+            db::CallGraphLayout::BranchSets,
+            None,
+        ))
+    }
+
+    #[napi(factory)]
+    pub fn open_enrolled(db_path: String, read_only: bool) -> Result<Self> {
+        let conn = db::enrolled::open(std::path::Path::new(&db_path), read_only)
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let version = read_only.then(|| String::from("10"));
+        Ok(Self::from_connection(
+            conn,
+            db::CallGraphLayout::BranchSets,
+            version,
+        ))
+    }
+
+    #[napi]
+    pub fn enrolled_state(&self) -> Result<db::enrolled::State> {
+        self.with_enrolled(db::enrolled::state)
+    }
+
+    #[napi]
+    pub fn transition_enrolled(
+        &self,
+        before: db::enrolled::State,
+        after: db::enrolled::State,
+    ) -> Result<bool> {
+        self.with_enrolled(|conn| db::enrolled::transition(conn, before, after))
+    }
+
+    #[napi]
+    pub fn enrolled_scope(
+        &self,
+        project: String,
+        catalog: String,
+    ) -> Result<db::enrolled::ScopedEvidence> {
+        self.with_enrolled(|conn| db::enrolled::scoped(conn, &project, &catalog))
+    }
+
+    #[napi]
+    pub fn replace_enrolled_scope(
+        &self,
+        project: String,
+        catalog: String,
+        scope: db::enrolled::ScopedEvidence,
+    ) -> Result<()> {
+        self.with_enrolled(|conn| db::enrolled::replace_scope(conn, &project, &catalog, scope))
+    }
+
+    #[napi]
+    pub fn enrolled_sibling_attempts(
+        &self,
+        project: String,
+        catalog: String,
+        id: String,
+    ) -> Result<Vec<String>> {
+        self.with_enrolled(|conn| db::enrolled::sibling_attempts(conn, &project, &catalog, &id))
+    }
+
+    #[napi]
+    pub fn enrolled_slot(&self, id: String) -> Result<Option<String>> {
+        self.with_enrolled(|conn| db::enrolled::slot(conn, &id))
+    }
+
+    #[napi]
+    pub fn insert_enrolled_slot(&self, id: String, evidence: String) -> Result<()> {
+        self.with_enrolled(|conn| db::enrolled::insert_slot(conn, &id, &evidence))
+    }
+
+    #[napi]
+    pub fn collectible_enrolled_slots(&self) -> Result<Vec<String>> {
+        self.with_enrolled(db::enrolled::collect_slots)
+    }
+
+    #[napi]
+    pub fn save_enrolled_checkpoint(
+        &self,
+        epoch: String,
+        canonical_path: String,
+        evidence: String,
+    ) -> Result<()> {
+        self.with_enrolled(|conn| {
+            db::enrolled::checkpoint(conn, &epoch, &canonical_path, &evidence)
+        })
+    }
+
+    #[napi]
+    pub fn read_enrolled_checkpoint(
+        &self,
+        epoch: String,
+        canonical_path: String,
+    ) -> Result<Option<String>> {
+        self.with_enrolled(|conn| db::enrolled::read_checkpoint(conn, &epoch, &canonical_path))
+    }
+
+    #[napi]
+    pub fn clear_enrolled_checkpoints(&self) -> Result<()> {
+        self.with_enrolled(db::enrolled::clear_checkpoints)
+    }
+
+    #[napi]
+    pub fn has_enrolled_model_evidence(&self) -> Result<bool> {
+        self.with_enrolled(db::enrolled::has_model_evidence)
+    }
+
+    fn with_enrolled<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> db::DbResult<T>,
+    ) -> Result<T> {
+        self.with_conn(|conn| f(conn).map_err(|error| Error::from_reason(error.to_string())))
+    }
+
+    #[napi(factory)]
     pub fn create_empty_read_only() -> Result<Self> {
         let conn =
             db::create_empty_read_only_db().map_err(|e| Error::from_reason(e.to_string()))?;
@@ -202,6 +321,17 @@ impl Database {
             let result = db::get_embedding(conn, &content_hash)
                 .map_err(|e| Error::from_reason(e.to_string()))?;
             Ok(result.map(Buffer::from))
+        })
+    }
+
+    #[napi]
+    pub fn get_embedding_texts_for_file(
+        &self,
+        file_path: String,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        self.with_conn(|conn| {
+            db::get_embedding_texts_for_file(conn, &file_path)
+                .map_err(|e| Error::from_reason(e.to_string()))
         })
     }
 
@@ -612,6 +742,13 @@ impl Database {
     }
 
     #[napi]
+    pub fn has_branch_chunks(&self) -> Result<bool> {
+        self.with_conn(|conn| {
+            db::has_branch_chunks(conn).map_err(|e| Error::from_reason(e.to_string()))
+        })
+    }
+
+    #[napi]
     pub fn get_chunk_count(&self) -> Result<u32> {
         self.with_conn(|conn| {
             let count = db::get_chunk_count(conn).map_err(|e| Error::from_reason(e.to_string()))?;
@@ -1010,31 +1147,6 @@ impl Database {
         self.with_conn(|conn| {
             db::resolve_call_edge(conn, &edge_id, &to_symbol_id)
                 .map_err(|e| Error::from_reason(e.to_string()))
-        })
-    }
-
-    #[napi]
-    pub fn find_shortest_path(
-        &self,
-        from_name: String,
-        to_name: String,
-        branch: String,
-        max_depth: Option<u32>,
-    ) -> Result<Vec<PathHopData>> {
-        self.with_conn(|conn| {
-            let depth = max_depth.unwrap_or(10);
-            let hops = db::find_shortest_path(conn, &from_name, &to_name, &branch, depth)
-                .map_err(|e| Error::from_reason(e.to_string()))?;
-            Ok(hops
-                .into_iter()
-                .map(|h| PathHopData {
-                    symbol_id: h.symbol_id,
-                    symbol_name: h.symbol_name,
-                    file_path: h.file_path,
-                    line: h.line,
-                    call_type: h.call_type,
-                })
-                .collect())
         })
     }
 

@@ -12,6 +12,8 @@ mod inverted_index;
 mod markup;
 mod module_syntax;
 mod parser;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod peer_socket;
 mod store;
 mod types;
 
@@ -85,6 +87,45 @@ pub fn parse_files(
         xml_subtree,
     )
     .map_err(|e| Error::from_reason(e.to_string()))
+}
+
+#[napi(object)]
+pub struct IndexedFunctionChunk {
+    pub kind: String,
+    pub name: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub hash: String,
+    pub source: Option<String>,
+    pub embedding_text: Option<String>,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionWitness {
+    pub id: String,
+    pub prefix: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionSnapshot {
+    pub rows: Vec<u32>,
+    pub witnesses: Vec<IndexedFunctionWitness>,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionReplayInput {
+    pub file_path: String,
+    pub chunks: Vec<IndexedFunctionChunk>,
+    pub snapshot: IndexedFunctionSnapshot,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionProof {
+    pub keys: Vec<String>,
+    pub distinct_expressions: Vec<String>,
+    pub replay_budget_exhausted: bool,
 }
 
 #[napi]
@@ -236,6 +277,25 @@ impl VectorStore {
     }
 
     #[napi]
+    pub fn matches(&self, expected: &VectorStore) -> Result<bool> {
+        self.inner
+            .matches(&expected.inner)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn search_scoped(
+        &self,
+        query_vector: Vec<f64>,
+        limit: u32,
+        allowed_ids: Vec<String>,
+    ) -> Result<Vec<SearchResult>> {
+        self.inner
+            .search_scoped(&query_vector, limit as usize, &allowed_ids)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
     pub fn remove(&mut self, id: String) -> Result<bool> {
         self.inner
             .remove(&id)
@@ -247,6 +307,20 @@ impl VectorStore {
         self.inner
             .save()
             .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn save_enrolled(
+        &mut self,
+        vector_written: napi::bindgen_prelude::Function<(), ()>,
+    ) -> Result<()> {
+        self.inner
+            .save_with_observation(|| {
+                vector_written
+                    .call(())
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            })
+            .map_err(|error| Error::from_reason(error.to_string()))
     }
 
     #[napi]
@@ -443,15 +517,6 @@ pub struct CallEdgeData {
 }
 
 #[napi(object)]
-pub struct PathHopData {
-    pub symbol_id: String,
-    pub symbol_name: String,
-    pub file_path: String,
-    pub line: u32,
-    pub call_type: String,
-}
-
-#[napi(object)]
 pub struct ReachabilityData {
     pub symbol_id: String,
     pub symbol_name: String,
@@ -563,6 +628,26 @@ impl InvertedIndex {
         results
             .into_iter()
             .take(limit)
+            .map(|(chunk_id, score)| KeywordSearchResult { chunk_id, score })
+            .collect()
+    }
+
+    #[napi]
+    pub fn matches(&self, expected: &InvertedIndex) -> bool {
+        self.inner.matches(&expected.inner)
+    }
+
+    #[napi]
+    pub fn search_scoped(
+        &self,
+        query: String,
+        limit: u32,
+        chunk_ids: Vec<String>,
+    ) -> Vec<KeywordSearchResult> {
+        self.inner
+            .search_scoped(&query, Some(&chunk_ids))
+            .into_iter()
+            .take(limit as usize)
             .map(|(chunk_id, score)| KeywordSearchResult { chunk_id, score })
             .collect()
     }

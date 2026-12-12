@@ -1732,6 +1732,7 @@ describe("indexer failed batch recovery", () => {
     const failedStats = await resettingIndexer.index();
     expect(failedStats.failedChunks).toBeGreaterThan(0);
     expect(db.getMetadata(`index.forceReembed.${projectHash}`)).toBe("true");
+    expect(db.getMetadata(`index.embeddingStrategyVersion.${projectHash}`)).toBeNull();
 
     const sharedChunkId = db.getChunksByFile(canonicalKbFile)[0]?.chunkId;
     expect(sharedChunkId).toBeTruthy();
@@ -1745,6 +1746,7 @@ describe("indexer failed batch recovery", () => {
     expect(retry.remaining).toBe(0);
     expect(retry.succeeded).toBeGreaterThan(0);
     expect(db.getMetadata(`index.forceReembed.${projectHash}`)).toBeNull();
+    expect(db.getMetadata(`index.embeddingStrategyVersion.${projectHash}`)).toBe("2");
     expect(db.chunkExistsOnBranch(projectABranch, sharedChunkId!)).toBe(true);
   });
 

@@ -13,8 +13,9 @@ testing = []
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "2.16", default-features = false, features = ["napi9", "async", "serde-json"] }
+napi = { version = "2.16", default-features = false, features = ["napi9", "async", "serde-json", "compat-mode"] }
 napi-derive = "2.16"
+libloading = "=0.8.9"
 
 tree-sitter = "0.26.8"
 tree-sitter-typescript = "0.23"
@@ -48,6 +49,9 @@ rayon = "1.10"
 thiserror = "1.0"
 anyhow = "1.0"
 streaming-iterator = "0.1"
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"
+
 # On Linux/macOS: use default features (simsimd + fp16lib) for SIMD-accelerated vector ops
 # On Windows: disable simsimd — MSVC lacks _mm512_reduce_add_ph intrinsic (usearch#325)
 [target.'cfg(not(target_os = "windows"))'.dependencies]

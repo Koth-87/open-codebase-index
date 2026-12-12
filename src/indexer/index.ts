@@ -1,5 +1,5 @@
 import type { Stats } from "fs";
-import { existsSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
 import * as path from "path";
 import { performance } from "perf_hooks";
 import { execFile } from "child_process";
@@ -39,7 +39,7 @@ import {
 } from "../native/index.js";
 import type { ParsedFile, SymbolData, CallEdgeData, PathHopData, ReachabilityData, CommunityData, CommunityCouplingData, CentralityData } from "../native/index.js";
 import type { BranchCallSet } from "../native/types.js";
-import { getBranchOrDefault, getBaseBranch, isGitRepo } from "../git/index.js";
+import { getBranchOrDefault, getBaseBranch, isGitRepo, type ApprovedGitState } from "../git/index.js";
 import { isFullGitCommit, resolveLocalGitCommit, withMaterializedBranch } from "../git/branch-materialization.js";
 import type { HostMode } from "../config/host.js";
 import { isProjectIndexPathOwnedByProject, resolveProjectIndexPath } from "../config/paths.js";
@@ -59,6 +59,7 @@ import {
   rankSemanticOnlyResults,
   type RankedCandidate,
 } from "./search-ranking.js";
+import { FunctionWrapperFilter, matchesChunkType, readRegularSource } from "./function-filter.js";
 export {
   applyCommunityBoost,
   fuseResultsRrf,
@@ -70,6 +71,7 @@ export {
 import { inferExactSymbolFromQuery } from "../tools/symbol-inference.js";
 import { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
 export { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
+import { indexedSymbolId } from "./indexed-symbol-id.js";
 import {
   buildDeterministicIdentifierPass,
   buildIdentifierDefinitionLane,
@@ -118,7 +120,12 @@ import {
   type FailedBatchWriter,
 } from "./failed-state-persistence.js";
 import { iterateOrderedFileBatches, type FileBatchLimits } from "./file-batches.js";
-import { canonicalizePathForComparison, isPathWithinRoot } from "../utils/canonical-path.js";
+import {
+  canonicalizePathForComparison,
+  isPathInCanonicalDirectory,
+  isPathWithinRoot,
+  matchesFinalFileExtension,
+} from "../utils/canonical-path.js";
 import {
   createProviderRequestSignal,
   isOperationInterruption,
@@ -138,6 +145,8 @@ import {
 import { generatePreparedChunkId, PDF_EXTRACTION_VERSION, prepareDocument, prepareDocuments, type PreparedDocument } from "../documents/prepare.js";
 import { decodeSourceText, SOURCE_TEXT_VERSION, UnsupportedSourceEncodingError } from "../documents/source-text.js";
 import { PdfExtractionError } from "../documents/pdf.js";
+import { enrolledFreshness, publishEnrolledSelection, validateEnrolledScope, type EnrolledChunk } from "./enrolled-evidence.js";
+import { evidenceDigest, EnrolledPublicationError, type EnrolledStore } from "./enrolled-store.js";
 import {
   prepareScipTypeScriptEnrichment,
   type PreparedScipEnrichment,
@@ -450,6 +459,10 @@ export interface IndexerRuntimeOptions {
   indexPath?: string;
   /** Read-only SQLite source override. Vector and keyword artifacts remain at indexPath. */
   readOnlyDatabasePath?: string;
+  /** Source and Git state validated by the isolated service for this operation. */
+  isolatedGit?: ApprovedGitState;
+  /** Administrator-enrolled store. Only the isolated service may select it. */
+  enrolledStore?: EnrolledStore;
   /** Internal test and benchmark override. Production uses the fixed limits. */
   fileBatchLimits?: FileBatchLimits;
   /** Internal test and benchmark override. Production uses a fixed default. */
@@ -786,6 +799,7 @@ interface IndexCompatibility {
 const INDEX_METADATA_VERSION = "1";
 const PROJECT_PATH_STORAGE_VERSION = "2";
 const GLOBAL_PATH_STORAGE_VERSION = "1";
+const RUNTIME_STATE_ARTIFACT_PATTERN = /^(?:file-hashes|failed-batches)(?:\.[a-f0-9]{16})?\.json$/;
 type BranchMigrationVersionRecord = readonly [prefix: string, version: string];
 
 const BRANCH_MIGRATION_VERSIONS = {
@@ -959,6 +973,7 @@ export function buildSymbolDefinitionLane(
   fallbackCandidates: RankedCandidate[],
   prioritizeSourcePaths: boolean = classifyQueryIntentRaw(query) === "source",
   allowNonSourcePaths: boolean = false,
+  publishedText: boolean = false,
 ): RankedCandidate[] {
   if (!prioritizeSourcePaths) {
     return [];
@@ -1012,6 +1027,7 @@ export function buildSymbolDefinitionLane(
           name: chunk.name ?? undefined,
           language: chunk.language,
           ...metadataHashes(chunk.contentHash),
+          ...(publishedText && chunk.sourceText !== undefined ? { sourceText: chunk.sourceText } : {}),
           ...metadataFromBlame(blameFromChunkData(chunk)),
         },
       });
@@ -1261,28 +1277,27 @@ export function selectIndexableChunks<T extends { chunkType: string; documentLoc
   return selected;
 }
 
+function matchesSearchPathFilters(
+  filePath: string,
+  options: Pick<SearchFilterOptions, "fileType" | "directory"> | undefined,
+  projectRoot: string,
+): boolean {
+  if (options?.fileType && !matchesFinalFileExtension(filePath, options.fileType)) {
+    return false;
+  }
+  return !options?.directory || isPathInCanonicalDirectory(filePath, options.directory, projectRoot);
+}
+
 function matchesHardSearchFilters(
   candidate: RankedCandidate,
   options: SearchFilterOptions | undefined,
   projectRoot: string,
 ): boolean {
-  if (options?.fileType) {
-    const ext = candidate.metadata.filePath.split(".").pop()?.toLowerCase();
-    const requestedExtension = options.fileType.trim().toLowerCase().replace(/^\./, "");
-    if (ext !== requestedExtension) return false;
+  if (!matchesSearchPathFilters(candidate.metadata.filePath, options, projectRoot)) {
+    return false;
   }
 
-  if (options?.directory) {
-    const candidatePath = canonicalizePathForComparison(
-      path.resolve(projectRoot, candidate.metadata.filePath.replace(/\\/g, path.sep)),
-    );
-    const directoryPath = canonicalizePathForComparison(
-      path.resolve(projectRoot, options.directory.trim().replace(/\\/g, path.sep)),
-    );
-    if (!isPathWithinRoot(candidatePath, directoryPath)) return false;
-  }
-
-  if (options?.chunkType && candidate.metadata.chunkType !== options.chunkType) {
+  if (options?.chunkType && !matchesChunkType(candidate.metadata, options.chunkType)) {
     return false;
   }
 
@@ -1355,6 +1370,9 @@ export class Indexer {
   private readonly expectedCommitOverride: string | undefined;
   private readonly indexPathOverride: string | undefined;
   private readonly readOnlyDatabasePathOverride: string | undefined;
+  private readonly isolatedGit: ApprovedGitState | undefined;
+  private readonly enrolledStore: EnrolledStore | undefined;
+  private enrolledReader = false;
   private readonly projectIdentityHash: string;
   private indexPath: string;
   private store: VectorStore | null = null;
@@ -1408,6 +1426,13 @@ export class Indexer {
     this.expectedCommitOverride = runtimeOptions.expectedCommit?.toLowerCase();
     this.indexPathOverride = runtimeOptions.indexPath;
     this.readOnlyDatabasePathOverride = runtimeOptions.readOnlyDatabasePath;
+    this.isolatedGit = runtimeOptions.isolatedGit;
+    this.enrolledStore = runtimeOptions.enrolledStore;
+    if (this.enrolledStore && (!this.isolatedGit || config.scope !== "global" || config.indexing.mode !== "hybrid" ||
+        config.knowledgeBases.length || runtimeOptions.materializedProjectRoot || runtimeOptions.branchName ||
+        runtimeOptions.catalogIdentity || runtimeOptions.readOnlyDatabasePath || runtimeOptions.expectedCommit)) {
+      throw new Error("Enrolled stores require the approved isolated global hybrid route");
+    }
     this.fileBatchLimits = runtimeOptions.fileBatchLimits;
     this.checkpointIntervalChunks = runtimeOptions.checkpointIntervalChunks;
     this.config = config;
@@ -1419,16 +1444,26 @@ export class Indexer {
     this.xmlPolicyKey = this.xmlSubtree ? `xml-subtrees-v1:${hashContent(JSON.stringify(this.xmlSubtree))}${structuralCap}` : structuralCap;
     this.xmlPolicy = this.xmlSuffixes.length || this.xmlSubtree ? JSON.stringify([this.xmlPolicyKey, this.xmlSuffixes]) : "";
     this.host = host;
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
     this.indexPath = this.getIndexPath();
     this.refreshRuntimeArtifactPaths();
     this.logger = initializeLogger(config.debug);
+  }
+
+  private selectBranchInfo(): "isolated" | "git" | "non-git" {
+    if (this.isolatedGit) {
+      this.currentBranch = this.isolatedGit.branch;
+      this.baseBranch = this.isolatedGit.baseBranch;
+      return "isolated";
+    }
+    if (isGitRepo(this.materializedProjectRoot)) {
+      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
+      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
+      return "git";
+    }
+    this.currentBranch = "default";
+    this.baseBranch = "default";
+    return "non-git";
   }
 
   private getIndexPath(): string {
@@ -1549,14 +1584,8 @@ export class Indexer {
     return parsed.symbols
       .filter((parsedSymbol) => CALL_GRAPH_SYMBOL_CHUNK_TYPES.has(parsedSymbol.kind))
       .map((parsedSymbol) => {
-        // Keep the existing shared declaration ID format across languages.
-        // The namespace is historical; it does not select a resolver.
-        const symbolId = `sym_${hashContent(
-          `structural-js:shared:${parsed.path}:${parsedSymbol.name}:${parsedSymbol.kind}:`
-          + `${parsedSymbol.startLine}:${parsedSymbol.startCol}:${parsedSymbol.endLine}:${parsedSymbol.endCol}:${parsed.hash}`,
-        )}`;
         return {
-          id: symbolId,
+          id: indexedSymbolId(parsed.path, parsedSymbol, parsed.hash),
           filePath: parsed.path,
           name: parsedSymbol.name,
           kind: parsedSymbol.kind,
@@ -1648,6 +1677,7 @@ export class Indexer {
     callback: (recoveredOwners: readonly IndexLockOwner[]) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
+    if (this.enrolledStore) throw new Error("Legacy maintenance is unavailable on enrolled stores");
     throwIfOperationAborted(signal);
     this.refreshBranchInfo();
     const lease = acquireIndexLock(this.indexPath, operation, {
@@ -2183,7 +2213,7 @@ export class Indexer {
 
   private getBranchCatalogKeys(): string[] {
     const primary = this.getBranchCatalogKey();
-    if (this.config.scope !== "global") {
+    if (this.config.scope !== "global" || this.isolatedGit) {
       return [primary];
     }
 
@@ -2197,7 +2227,7 @@ export class Indexer {
 
   private getBranchCatalogCleanupKeys(): string[] {
     const primary = this.getBranchCatalogKey();
-    if (this.config.scope !== "global") {
+    if (this.config.scope !== "global" || this.isolatedGit) {
       return [primary];
     }
 
@@ -2276,11 +2306,26 @@ export class Indexer {
   }
 
   private isFileInCurrentScope(filePath: string, roots: string[]): boolean {
+    if (this.isolatedGit) {
+      if (!path.isAbsolute(filePath) || path.resolve(filePath) !== filePath || !roots.some((root) => isPathWithinRoot(filePath, root))) {
+        return false;
+      }
+      try {
+        return realpathSync(filePath) === filePath;
+      } catch (error) {
+        // Keep ownership of deleted paths so ordinary indexing can retire their rows.
+        // The isolated service validates the full administrator-owned tree before dispatch.
+        return (error as NodeJS.ErrnoException).code === "ENOENT";
+      }
+    }
     const canonicalFilePath = this.getCanonicalStoredFilePath(filePath);
     return roots.some((root) => isPathWithinRoot(canonicalFilePath, root));
   }
 
   private isFileInProjectRoot(filePath: string, projectRoot = this.projectRoot): boolean {
+    if (this.isolatedGit) {
+      return this.isFileInCurrentScope(filePath, [projectRoot]);
+    }
     return isPathWithinRoot(
       this.getCanonicalStoredFilePath(filePath),
       this.getCanonicalPath(projectRoot),
@@ -3310,6 +3355,7 @@ export class Indexer {
     options?: {
       definitionIntent?: boolean;
       hasIdentifierHints?: boolean;
+      requireRegularSource?: boolean;
       signal?: AbortSignal;
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
@@ -3372,7 +3418,7 @@ export class Indexer {
         const documents = await Promise.all(
           bandCandidates.map(async (candidate) => ({
             id: candidate.id,
-            text: await this.createRerankerDocumentText(candidate, markupContentCache),
+            text: await this.createRerankerDocumentText(candidate, markupContentCache, options?.requireRegularSource),
           }))
         );
         const rankedIds = await this.callExternalReranker(
@@ -3503,15 +3549,17 @@ export class Indexer {
     filePath: string,
     contextLines: number,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<{ content: string; startLine: number; endLine: number }> {
     const isMarkup = this.isMarkup(filePath) || metadata.language === "xml";
     const declarationSource = this.csharpMaxBytes !== undefined && path.extname(filePath).toLowerCase() === ".cs";
     if (isMarkup || declarationSource) {
       let pending = markupContentCache.get(filePath);
       if (!pending) {
-        pending = fsPromises.readFile(filePath).then((bytes) => {
+        const source = requireRegularSource ? readRegularSource(filePath) : fsPromises.readFile(filePath).then(decodeSourceText);
+        pending = source.then((content) => {
           const [parsed] = parseFiles(
-            [{ path: filePath, content: decodeSourceText(bytes), language: this.xmlLanguageOverride(filePath) }],
+            [{ path: filePath, content, language: this.xmlLanguageOverride(filePath) }],
             this.config.indexing.linesPerChunk,
             this.config.indexing.maxChunksPerFile,
             false, false, this.csharpMaxBytes, this.xmlSubtree,
@@ -3537,7 +3585,7 @@ export class Indexer {
       if (content !== undefined) return { content, startLine: metadata.startLine, endLine: metadata.endLine };
     }
 
-    const source = decodeSourceText(await fsPromises.readFile(filePath));
+    const source = requireRegularSource ? await readRegularSource(filePath) : decodeSourceText(await fsPromises.readFile(filePath));
     const hasTerminalNewline = source.endsWith("\n");
     const lines = source.split("\n");
     if (hasTerminalNewline) lines.pop();
@@ -3554,6 +3602,7 @@ export class Indexer {
   private async createRerankerDocumentText(
     candidate: RankedCandidate,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<string> {
     const parts = [
       `path: ${candidate.metadata.filePath}`,
@@ -3582,6 +3631,7 @@ export class Indexer {
           this.toMaterializedFilePath(candidate.metadata.filePath),
           0,
           markupContentCache,
+          requireRegularSource,
         );
         const snippet = content.trim();
         parts.push("snippet:");
@@ -3596,6 +3646,7 @@ export class Indexer {
   }
 
   async initialize(): Promise<void> {
+    if (this.enrolledStore && !this.enrolledReader) throw new Error("An enrolled reader requires a publication observation");
     if (this.initializationPromise) {
       await this.initializationPromise;
     }
@@ -3863,7 +3914,7 @@ export class Indexer {
       try {
         this.indexCompatibility = isStructural
           ? { compatible: true }
-          : this.validateIndexCompatibility(this.configuredProviderInfo!);
+          : this.validateIndexCompatibility(this.configuredProviderInfo!, issues.size > 0);
       } catch (error) {
         setIssue("database", this.getDatabaseReadIssueMessage(), error);
       }
@@ -3957,6 +4008,7 @@ export class Indexer {
     const dbPath = path.join(this.indexPath, "codebase.db");
     const readerDbPath = this.readOnlyDatabasePathOverride ?? dbPath;
     let dbIsNew = !existsSync(dbPath);
+    let unreadableKeywordSnapshot = false;
     const readerArtifactFingerprint = mode === "reader"
       ? this.captureReaderArtifactFingerprint()
       : null;
@@ -4006,9 +4058,7 @@ export class Indexer {
         this.invertedIndex.load();
       } catch (error) {
         if (isUnsupportedKeywordIndexVersion(error)) throw error;
-        if (existsSync(invertedIndexPath)) {
-          await fsPromises.unlink(invertedIndexPath);
-        }
+        unreadableKeywordSnapshot = existsSync(invertedIndexPath);
         this.invertedIndex = new InvertedIndex(invertedIndexPath);
       }
 
@@ -4067,6 +4117,11 @@ export class Indexer {
           );
           this.database = Database.createEmptyReadOnly();
         }
+        // A shared catalog can have published chunks even when this branch is unregistered.
+        if (this.isolatedGit && !vectorStoreExists && !vectorMetadataExists &&
+            this.database.hasBranchChunks()) {
+          this.recordReadIssue("vectors", vectorReadFailureMessage);
+        }
       } else {
         this.database = Database.createEmptyReadOnly();
         if (this.store.count() > 0) {
@@ -4078,16 +4133,13 @@ export class Indexer {
       }
     }
 
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
+    const branchSource = this.selectBranchInfo();
+    if (branchSource === "git") {
       this.logger.branch("info", "Detected git repository", {
         currentBranch: this.currentBranch,
         baseBranch: this.baseBranch,
       });
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
+    } else if (branchSource === "non-git") {
       this.logger.branch("debug", "Not a git repository, using default branch");
     }
     this.refreshRuntimeArtifactPaths();
@@ -4102,7 +4154,17 @@ export class Indexer {
 
     this.loadFileHashCache();
 
-    this.indexCompatibility = this.validateIndexCompatibility(this.configuredProviderInfo);
+    this.indexCompatibility = this.validateIndexCompatibility(
+      this.configuredProviderInfo,
+      unreadableKeywordSnapshot || this.readIssues.length > 0,
+    );
+    if (unreadableKeywordSnapshot && existsSync(invertedIndexPath)) {
+      if (this.isRefusedOrdinaryModelChange()) {
+        this.recordReadIssue("keyword", this.getKeywordReadIssueMessage());
+      } else {
+        await fsPromises.unlink(invertedIndexPath);
+      }
+    }
     if (!this.indexCompatibility.compatible) {
       this.logger.warn("Index compatibility issue detected", {
         reason: this.indexCompatibility.reason,
@@ -4210,13 +4272,7 @@ export class Indexer {
       }
     }
 
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
     this.refreshRuntimeArtifactPaths();
     this.loadFileHashCache();
     this.indexCompatibility = { compatible: true };
@@ -4400,10 +4456,9 @@ export class Indexer {
     if (!existsSync(this.indexPath)) return;
 
     const names = await fsPromises.readdir(this.indexPath);
-    const runtimeStatePattern = /^(?:file-hashes|failed-batches)(?:\.[a-f0-9]{16})?\.json$/;
     await Promise.all(
       names
-        .filter((name) => runtimeStatePattern.test(name))
+        .filter((name) => RUNTIME_STATE_ARTIFACT_PATTERN.test(name))
         .map((name) => fsPromises.rm(path.join(this.indexPath, name), { force: true })),
     );
   }
@@ -4509,6 +4564,34 @@ export class Indexer {
       || this.fileHashCache.size > 0;
   }
 
+  private isHybridStoreEmpty(): boolean {
+    if (!this.store || !this.database || !this.invertedIndex || this.store.count() !== 0
+      || this.invertedIndex.getDocumentCount() !== 0) {
+      return false;
+    }
+
+    try {
+      // The model and embedding cache span every project and branch in this store.
+      const { embeddingCount, chunkCount, branchCount, symbolCount, callEdgeCount } = this.database.getStats();
+      if (embeddingCount || chunkCount || branchCount || symbolCount || callEdgeCount) return false;
+
+      for (const entry of readdirSync(this.indexPath, { withFileTypes: true })) {
+        if (!RUNTIME_STATE_ARTIFACT_PATTERN.test(entry.name)) continue;
+        // Failed batches are pending work, not an empty-store declaration.
+        if (!entry.isFile() || entry.name.startsWith("failed-batches")) return false;
+        const hashes: unknown = JSON.parse(readFileSync(path.join(this.indexPath, entry.name), "utf8"));
+        if (hashes === null || typeof hashes !== "object" || Array.isArray(hashes)
+          || Object.keys(hashes).length !== 0) {
+          return false;
+        }
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn("Could not establish that the hybrid index is empty", { error: getErrorMessage(error) });
+      return false;
+    }
+  }
+
   private loadIndexMetadata(): IndexMetadata | null {
     if (!this.database) return null;
 
@@ -4527,17 +4610,36 @@ export class Indexer {
     };
   }
 
-  private saveIndexMetadata(provider: ConfiguredProviderInfo | null): void {
-    if (!this.database) return;
+  private saveIndexMetadata(provider: ConfiguredProviderInfo | null, strategyPublished = false): void {
+    const database = this.database;
+    if (!database) return;
+    this.saveIndexCompatibilityMetadata(database, provider);
+    this.saveIndexCompletionMetadata(database, provider, strategyPublished);
+  }
 
+  private saveIndexCompatibilityMetadata(database: Database, provider: ConfiguredProviderInfo | null): void {
+    database.setMetadata("index.version", INDEX_METADATA_VERSION);
+    database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
+    if (provider !== null) {
+      database.setMetadata("index.embeddingProvider", provider.provider);
+      database.setMetadata("index.embeddingModel", provider.modelInfo.model);
+      database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
+      database.setMetadata("index.embeddingContract", embeddingContract(provider, this.config.embeddingFallback));
+    }
+  }
+
+  private saveIndexCompletionMetadata(
+    database: Database,
+    provider: ConfiguredProviderInfo | null,
+    strategyPublished = false,
+  ): void {
     const now = new Date().toISOString();
-    const existingCreatedAt = this.database.getMetadata("index.createdAt");
-    const completeProjectEmbeddingStrategyReset = provider !== null && !this.hasProjectForceReembedPending();
+    const existingCreatedAt = database.getMetadata("index.createdAt");
+    const completeProjectEmbeddingStrategyReset = provider !== null && !strategyPublished && !this.hasProjectForceReembedPending();
 
-    this.saveCompatibilityRecord(provider);
-    this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
+    database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
     if (this.localModuleResolutionConfigHash !== null) {
-      this.database.setMetadata(
+      database.setMetadata(
         this.getLocalModuleResolutionConfigMetadataKey(),
         this.localModuleResolutionConfigHash,
       );
@@ -4546,37 +4648,20 @@ export class Indexer {
     if (provider !== null) {
       if (this.config.scope === "global") {
         if (completeProjectEmbeddingStrategyReset) {
-          this.database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+          database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
         }
-        this.database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
+        database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
         if (completeProjectEmbeddingStrategyReset) {
-          this.database.deleteMetadata(this.getProjectForceReembedMetadataKey());
+          database.deleteMetadata(this.getProjectForceReembedMetadataKey());
         }
-      } else {
-        this.database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
+      } else if (!strategyPublished) {
+        database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
       }
     }
-    this.database.setMetadata("index.updatedAt", now);
+    database.setMetadata("index.updatedAt", now);
 
     if (!existingCreatedAt) {
-      this.database.setMetadata("index.createdAt", now);
-    }
-  }
-
-  /**
-   * The store-wide compatibility record read by validateIndexCompatibility: format
-   * version, path storage, and the embedding provider, model, dimensions, and
-   * contract. Callers write it in the transaction that commits the data it describes.
-   */
-  private saveCompatibilityRecord(provider: ConfiguredProviderInfo | null): void {
-    if (!this.database) return;
-    this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
-    this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
-    if (provider !== null) {
-      this.database.setMetadata("index.embeddingProvider", provider.provider);
-      this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
-      this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
-      this.database.setMetadata("index.embeddingContract", embeddingContract(provider, this.config.embeddingFallback));
+      database.setMetadata("index.createdAt", now);
     }
   }
 
@@ -4590,8 +4675,13 @@ export class Indexer {
    */
   private publishCommittedEmbeddingStrategy(
     database: Database,
-    forcedReembed: "none" | "complete" | "incomplete",
+    forcedReembed: "none" | "complete" | "incomplete" | "input-failed",
   ): void {
+    if (forcedReembed === "input-failed") {
+      // An embedding-only retry cannot recover files that were never prepared.
+      database.deleteMetadata(this.getProjectMigrationFinalizedMetadataKey());
+      return;
+    }
     if (this.config.scope !== "global") {
       database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
       return;
@@ -4630,7 +4720,10 @@ export class Indexer {
     );
   }
 
-  private validateIndexCompatibility(provider: ConfiguredProviderInfo): IndexCompatibility {
+  private validateIndexCompatibility(
+    provider: ConfiguredProviderInfo,
+    hasUnreadableArtifacts = this.readIssues.length > 0,
+  ): IndexCompatibility {
     const storedMetadata = this.loadIndexMetadata();
 
     const storedPathStorageVersion = this.database?.getMetadata("index.pathStorageVersion")
@@ -4649,10 +4742,10 @@ export class Indexer {
       return { compatible: true };
     }
 
-    // A record over an empty store describes no vectors: the next index adopts the
-    // current provider. Cached embeddings are keyed by contract, so none are reused.
-    if (!this.hasStoredIndexData()) {
-      return { compatible: true };
+    // A declaration alone does not bind an empty store. Check all tenants,
+    // caches and pending retries, not just this project's active vectors.
+    if (!hasUnreadableArtifacts && !this.hasStoredIndexData() && this.isHybridStoreEmpty()) {
+      return { compatible: true, storedMetadata };
     }
 
     const currentProvider = provider.provider;
@@ -4717,6 +4810,10 @@ export class Indexer {
     readIssues: readonly IndexReadIssue[];
     compatibility: IndexCompatibility;
   }> {
+    if (this.enrolledStore) {
+      if (!this.enrolledReader) throw new Error("An enrolled reader requires a publication observation");
+      return { ...this.requireLoadedIndexState(), readIssues: [], compatibility: this.checkCompatibility() };
+    }
     this.refreshBranchInfo();
     let initializedReader = false;
     while (true) {
@@ -4757,6 +4854,13 @@ export class Indexer {
     }
   }
 
+  private isRefusedOrdinaryModelChange(): boolean {
+    const compatibility = this.indexCompatibility;
+    return this.activeIndexLease?.owner.operation === "index"
+      && compatibility?.code === IncompatibilityCode.MODEL_MISMATCH
+      && compatibility.storedMetadata?.embeddingProvider === this.configuredProviderInfo?.provider;
+  }
+
   private async ensureInitializedUnlocked(recoveredOwners: readonly IndexLockOwner[] = []): Promise<LoadedIndexState> {
     this.requireActiveLease();
 
@@ -4765,10 +4869,12 @@ export class Indexer {
     }
 
     let needsWriterInitialization = recoveredOwners.length > 0 || !this.isInitializedFor("writer");
-    if (!needsWriterInitialization && this.config.indexing.mode === "structural") {
+    const hasKeywordReadIssue = this.readIssues.some((issue) => issue.component === "keyword");
+    // Reject a future snapshot before resetting a reused writer: closing its database can checkpoint the WAL.
+    if (!needsWriterInitialization && (this.config.indexing.mode === "structural" || hasKeywordReadIssue)) {
       try {
         this.requireLoadedIndexState().invertedIndex.validateSnapshotVersion();
-        needsWriterInitialization = this.readIssues.some((issue) => issue.component === "keyword");
+        needsWriterInitialization = hasKeywordReadIssue;
       } catch (error) {
         if (isUnsupportedKeywordIndexVersion(error)) throw error;
         needsWriterInitialization = true;
@@ -4781,7 +4887,8 @@ export class Indexer {
     } else {
       this.refreshLoadedIndexState();
     }
-    if (this.config.indexing.autoGc) {
+    // A refused model change must leave the evidence that blocked adoption intact.
+    if (this.config.indexing.autoGc && !this.isRefusedOrdinaryModelChange()) {
       await this.maybeRunAutoGc();
     }
     return this.requireLoadedIndexState();
@@ -4915,6 +5022,7 @@ export class Indexer {
           ? await prepareDocument(descriptor.storedPath, bytes, linesPerChunk, signal, maxChunksPerFile)
           : byPath.get(descriptor.storedPath);
         if (!prepared) {
+          if (this.isolatedGit) onPrepareError?.(descriptor, new Error("Source preparation failed"));
           if (counts) counts.parseFailures++;
           return null;
         }
@@ -5035,8 +5143,135 @@ export class Indexer {
     return { filesCount, chunksCount, tokensToEmbed, ...(unsupportedEncodingFiles && { unsupportedEncodingFiles }), ...(diagnostics && { diagnostics }) };
   }
 
+  private enrolledContract(info: ConfiguredProviderInfo, model = info.modelInfo.model): string {
+    return evidenceDigest(JSON.stringify([
+      this.config.customProvider?.baseUrl, info.provider, model, info.modelInfo.dimensions,
+      getSafeEmbeddingChunkTokenLimit(info), EMBEDDING_STRATEGY_VERSION,
+    ]));
+  }
+
+  private enrolledSelectionPolicy(): string {
+    return evidenceDigest(JSON.stringify({
+      version: 1, pdf: PDF_EXTRACTION_VERSION, indexing: this.config.indexing,
+      include: this.config.include, additionalInclude: this.config.additionalInclude, exclude: this.config.exclude,
+    }));
+  }
+
+  private async discoverEnrolledFiles(signal: AbortSignal | undefined): Promise<CollectFilesResult> {
+    const selection = await this.discoverSourceFiles(signal, undefined);
+    const roots = [this.getCanonicalPath(this.projectRoot)];
+    for (const { path } of selection.files) {
+      if (!this.isFileInCurrentScope(path, roots)) throw new EnrolledPublicationError("unapproved_enrolled_source", null);
+    }
+    return selection;
+  }
+
+  async withEnrolledRead<T>(observe: () => Promise<T>): Promise<T> {
+    if (!this.enrolledStore) return observe();
+    return this.enrolledStore.read(async ({ database, store, invertedIndex }, contract) => {
+      const info = await resolveConfiguredEmbeddingProvider(this.config);
+      if (!info || (contract !== null && contract !== this.enrolledContract(info))) {
+        throw new EnrolledPublicationError("incompatible_enrolled_reader_contract", null);
+      }
+      this.database = database;
+      this.store = store;
+      this.invertedIndex = invertedIndex;
+      this.configuredProviderInfo = info;
+      this.provider = createEmbeddingProvider(info, false);
+      this.indexCompatibility = this.validateIndexCompatibility(info);
+      this.enrolledReader = true;
+      try {
+        return await observe();
+      } finally {
+        this.enrolledReader = false;
+        this.resetLoadedIndexState();
+      }
+    });
+  }
+
+  private async enrolledIndex(signal: AbortSignal): Promise<IndexStats> {
+    const enrolled = this.enrolledStore!;
+    const owner = this.getCanonicalPath(this.projectRoot);
+    const catalog = this.getBranchCatalogKey();
+    const info = await resolveConfiguredEmbeddingProvider(this.config);
+    if (!info) throw new EnrolledPublicationError("missing_enrolled_provider", null);
+    const provider = createEmbeddingProvider(info, false);
+    const maxTokens = getSafeEmbeddingChunkTokenLimit(info);
+    const { linesPerChunk, maxChunksPerFile, fallbackToTextOnMaxChunks, semanticOnly } = this.config.indexing;
+    const policy = this.enrolledSelectionPolicy();
+    return enrolled.write(owner, catalog, async (publication) => {
+      const { database } = publication;
+      const contract = this.enrolledContract(info);
+      if (publication.previousContract !== null && publication.previousContract !== contract) {
+        const priorModel = database.getMetadata("index.embeddingModel");
+        // Only a model change is eligible; the endpoint, provider, dimensions,
+        // preparation budget and strategy must reproduce the existing contract.
+        if (!priorModel || publication.previousContract !== this.enrolledContract(info, priorModel)) {
+          throw new EnrolledPublicationError("incompatible_enrolled_contract", publication.previousRevision);
+        }
+      }
+      return publishEnrolledSelection(publication, {
+        owner, catalog, policy, contract, commit: this.isolatedGit!.commit,
+        discovery: await this.discoverEnrolledFiles(signal), signal,
+        prepare: async (file, bytes): Promise<EnrolledChunk[]> => {
+          let prepared;
+          try {
+            prepared = await prepareDocument(file, bytes, linesPerChunk, signal, maxChunksPerFile);
+          } catch (error) {
+            if (error instanceof PdfExtractionError && error.details.code === "NO_EXTRACTABLE_TEXT") return [];
+            throw error;
+          }
+          if (prepared.parseFailed) throw new Error("Source preparation failed");
+          const chunks = prepared.kind === "source" && fallbackToTextOnMaxChunks &&
+              !isMarkupFilePath(file) && prepared.chunks.length > maxChunksPerFile
+             ? parseFileAsText(file, decodeSourceText(bytes), linesPerChunk)
+            : prepared.chunks;
+          const result = selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly).map((chunk) => {
+            const chunkId = chunk.documentLocation
+              ? generatePreparedChunkId(file, chunk, hashContent)
+              : generateChunkId(file, chunk);
+            const contentHash = generateChunkHash(chunk);
+            const { startLine, endLine, chunkType, name, language, content, documentLocation } = chunk;
+            return {
+              row: {
+                chunkId, contentHash, filePath: file, startLine, endLine, nodeType: chunkType, name, language,
+                documentKind: documentLocation?.kind, pageStart: documentLocation?.pageStart, pageEnd: documentLocation?.pageEnd, sourceText: content,
+              },
+              metadata: { filePath: file, startLine, endLine, chunkType, name, language, hash: contentHash, documentLocation, sourceText: content },
+              texts: createEmbeddingTexts(chunk, file, maxTokens),
+            };
+          });
+          return deduplicateLastById(result.map((chunk) => ({ id: chunk.row.chunkId, chunk }))).map(({ chunk }) => chunk);
+        },
+        embed: async ({ texts }) => {
+          const { embeddings, totalTokensUsed } = await provider.embedBatch(texts, { signal });
+          return { vector: poolEmbeddingVectors(embeddings, texts.map(estimateTokens)), tokensUsed: totalTokensUsed };
+        },
+        saveMarkers: (sealed, prepared) => {
+          this.saveIndexCompatibilityMetadata(database, info);
+          this.saveBranchCommit(database, this.isolatedGit!.commit);
+          const force = this.getProjectForceReembedMetadataKey();
+          const finalized = this.getProjectMigrationFinalizedMetadataKey();
+          if (sealed) {
+            database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+            database.setMetadata(finalized, "true");
+            database.deleteMetadata(force);
+          } else if (prepared && database.getMetadata(force) === "true") {
+            database.setMetadata(finalized, "true");
+          } else if (!prepared) {
+            database.deleteMetadata(finalized);
+          }
+          const now = new Date().toISOString();
+          if (!database.getMetadata("index.createdAt")) database.setMetadata("index.createdAt", now);
+          database.setMetadata("index.updatedAt", now);
+        },
+      });
+    });
+  }
+
   async index(onProgress?: ProgressCallback, options: IndexOperationOptions = {}): Promise<IndexStats> {
     throwIfOperationAborted(options.signal);
+    if (this.enrolledStore) return this.enrolledIndex(options.signal ?? new AbortController().signal);
     return this.withIndexMutationLease("index", async (recoveredOwners) => {
       throwIfOperationAborted(options.signal);
       return this.indexUnlocked(
@@ -5131,9 +5366,11 @@ export class Indexer {
     const previousXmlPolicy = database.getMetadata(xmlKey) ?? "";
     const xmlChanged = previousXmlPolicy !== this.xmlPolicy;
     throwIfOperationAborted(signal);
-    const materializedCommit = isGitRepo(this.materializedProjectRoot)
-      ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
-      : null;
+    const materializedCommit = this.isolatedGit
+      ? this.isolatedGit.commit
+      : isGitRepo(this.materializedProjectRoot)
+        ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
+        : null;
     if (this.expectedCommitOverride && materializedCommit !== this.expectedCommitOverride) {
       throw new Error(
         `Materialized repository HEAD ${materializedCommit ?? "did not resolve"}; expected ${this.expectedCommitOverride}.`,
@@ -5172,6 +5409,7 @@ export class Indexer {
       || database.getAllBranches().length > 0;
     const forceScopedReembed = !isStructural && scopedRoots !== null && database.getMetadata(this.getProjectForceReembedMetadataKey()) === "true";
     const failedForcedChunkIds = new Set<string>();
+    let scopedReembedInputFailed = false;
 
     if (!isStructural && !this.indexCompatibility?.compatible) {
       throw new Error(
@@ -5488,7 +5726,7 @@ export class Indexer {
     const allSymbolIds = new Set<string>();
     const failedChunkIds = new Set<string>();
     const retryableChunksWithExistingData = new Set<string>();
-    const gitBlameEnabled = this.config.indexing.gitBlame.enabled && isGitRepo(this.materializedProjectRoot);
+    const gitBlameEnabled = !this.isolatedGit && this.config.indexing.gitBlame.enabled && isGitRepo(this.materializedProjectRoot);
     let backfilledBlameMetadata = false;
 
     for (const filePath of unchangedFilePaths) {
@@ -5582,7 +5820,7 @@ export class Indexer {
       // for the empty store, and replaces any record that described no data.
       database.beginWriteTransaction();
       try {
-        this.saveCompatibilityRecord(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+        this.saveIndexCompatibilityMetadata(database, requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
         this.publishCommittedEmbeddingStrategy(database, "none");
         database.commitWriteTransaction();
       } catch (error) {
@@ -5683,8 +5921,11 @@ export class Indexer {
           (descriptor, error, readHash) => {
             if (error instanceof UnsupportedSourceEncodingError) {
               graphRefresh.recordUnsupportedSource(descriptor.storedPath, descriptor.hash, readHash);
-            } else if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
-              // The parser could not run; retry preparation even if the bytes do not change.
+            }
+            const pdfErrorCode = error instanceof PdfExtractionError ? error.details.code : undefined;
+            if (this.isolatedGit && pdfErrorCode === "NO_EXTRACTABLE_TEXT") return;
+            if (this.isolatedGit || pdfErrorCode === "PARSER_UNAVAILABLE") {
+              // Omit freshness so the next run retries even after reopening.
               currentFileHashes.delete(descriptor.storedPath);
             }
             const diagnostic = error instanceof PdfExtractionError
@@ -5692,6 +5933,9 @@ export class Indexer {
               : getErrorMessage(error);
             stats.parseFailures.push(`${descriptor.storedPath}: ${diagnostic}`);
           }, diagnostics?.preparation, isStructural && this.config.scope === "project" && !scipConfig.enabled);
+        if (forceScopedReembed && parsedFiles.length !== descriptorBatch.length) {
+          scopedReembedInputFailed = true;
+        }
         const parseMs = performance.now() - parseStartTime;
         this.logger.recordFilesParsed(parsedFiles.length);
         this.logger.recordParseDuration(parseMs);
@@ -5710,10 +5954,12 @@ export class Indexer {
           const parsed = entry.prepared;
           const descriptor = entry.descriptor;
           const sourceContent = entry.sourceContent;
+          if (forceScopedReembed && parsed.parseFailed) scopedReembedInputFailed = true;
+          if (this.isolatedGit && parsed.parseFailed) currentFileHashes.delete(descriptor.storedPath);
 
           if (
             parsed.parseFailed === true
-            || (parsed.chunks.length === 0 && !this.isMarkup(parsed.path))
+            || (!this.isolatedGit && parsed.chunks.length === 0 && !this.isMarkup(parsed.path))
           ) {
             stats.parseFailures.push(path.isAbsolute(parsed.path)
               ? path.relative(this.projectRoot, parsed.path)
@@ -6171,10 +6417,11 @@ export class Indexer {
         if (policyChanged) database.setMetadata(policyKey, this.csharpPolicy);
         saveFilePolicies();
         this.saveBranchCommit(database, indexedCommit);
-        // No in-scope chunk remains under a pending forced re-embed: it is complete.
-        if (!isStructural) this.publishCommittedEmbeddingStrategy(database, forceScopedReembed ? "complete" : "none");
+        // Empty prepared input is not a completed pass when preparation failed.
+        if (!isStructural) this.publishCommittedEmbeddingStrategy(database,
+          !forceScopedReembed ? "none" : scopedReembedInputFailed ? "input-failed" : "complete");
         if (isStructural) this.saveIndexMetadata(null);
-        else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+        else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), true);
         this.indexCompatibility = { compatible: true };
         if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
         throwIfOperationAborted(signal);
@@ -6213,6 +6460,7 @@ export class Indexer {
       if (forceScopedReembed) {
         for (const chunkId of failedForcedChunkIds) currentChunkIds.delete(chunkId);
       }
+
       this.replaceBranchCatalog(
         store,
         invertedIndex,
@@ -6228,7 +6476,8 @@ export class Indexer {
       if (!isStructural) {
         this.publishCommittedEmbeddingStrategy(
           database,
-          !forceScopedReembed ? "none" : failedForcedChunkIds.size === 0 ? "complete" : "incomplete",
+          !forceScopedReembed ? "none" : scopedReembedInputFailed ? "input-failed"
+            : failedForcedChunkIds.size === 0 ? "complete" : "incomplete",
         );
       }
       // The compatibility record must commit with the catalog it describes: on a
@@ -6236,7 +6485,7 @@ export class Indexer {
       // or 0D vectors, which only a forced rebuild clears. Branch freshness proofs
       // stay after the commit; their absence only causes revalidation.
       if (isStructural) this.saveIndexMetadata(null);
-      else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+      else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), true);
       if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
       throwIfOperationAborted(signal);
       database.commitWriteTransaction();
@@ -6407,6 +6656,10 @@ export class Indexer {
     return intersection / union;
   }
 
+  private shouldFilterRetrievalByBranch(filterByBranch: boolean): boolean {
+    return filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default");
+  }
+
   private prepareRetrievalPrefilters(
     database: Database,
     filterByBranch: boolean,
@@ -6421,7 +6674,7 @@ export class Indexer {
   } {
     let branchChunkIds: Set<string> | null = null;
     let branchSymbolIds: Set<string> | null = null;
-    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
+    if (this.shouldFilterRetrievalByBranch(filterByBranch)) {
       const branchCatalogKeys = this.getBranchCatalogKeys();
       branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
       if (includeBranchSymbols) {
@@ -6447,6 +6700,20 @@ export class Indexer {
     const allBranches = new Set(database.getAllBranches());
     const activeCatalogKey = this.getBranchCatalogKey();
     const activeCatalogChunkCount = new Set(branchCatalogKeys.flatMap((key) => database.getBranchChunkIds(key))).size;
+    if (this.enrolledStore) {
+      const owned = database.getMetadata("schema_version") === "10"
+        ? validateEnrolledScope(database.enrolledScope(this.getCanonicalPath(this.projectRoot), activeCatalogKey))
+        : { registered: false, sealed: false };
+      if ((!owned.registered && activeCatalogChunkCount > 0) ||
+          (owned.registered && !owned.sealed && activeCatalogChunkCount === 0)) {
+        throw new EnrolledPublicationError("unreadable_enrolled_branch", null);
+      }
+      return {
+        state: activeCatalogChunkCount > 0 ? "ready" : owned.registered ? "empty" : "missing",
+        activeCatalogChunkCount,
+        registeredCatalog: owned.registered,
+      };
+    }
     // Empty branches have no membership rows. Successful indexing still leaves
     // a branch-scoped migration marker, so absence and known-empty differ.
     const registeredCatalog = allBranches.has(activeCatalogKey)
@@ -6583,6 +6850,10 @@ export class Indexer {
     shouldPrefilterByBranch: boolean,
     temporalChunkIds: Set<string> | null,
   ): RankedCandidate[] {
+    if (this.enrolledStore && branchChunkIds) {
+      const selected = this.intersectChunkIdSets(branchChunkIds, temporalChunkIds)!;
+      return selected.size === 0 ? [] : store.searchScoped(embedding, initialLimit, [...selected]);
+    }
     const availableCount = temporalChunkIds?.size ?? store.count();
     if (availableCount === 0) return [];
     const allowedIds = temporalChunkIds === null ? undefined : Array.from(temporalChunkIds);
@@ -6616,6 +6887,7 @@ export class Indexer {
 
     const searchStartTime = performance.now();
 
+    if (this.enrolledStore && this.getBranchReadiness(database).activeCatalogChunkCount === 0) return [];
     if ((isStructural ? invertedIndex.getDocumentCount() : requireLoadedCapability(store, "vector store").count()) === 0) {
       this.logger.search("debug", "Search on empty index", { query });
       return [];
@@ -6663,7 +6935,7 @@ export class Indexer {
         );
       }
     } catch (error) {
-      if (isOperationInterruption(error)) throw error;
+      if (this.isolatedGit || isOperationInterruption(error)) throw error;
       throwIfOperationAborted(options?.signal);
       this.logger.warn("Query embedding failed; falling back to keyword-only search", {
         query,
@@ -6706,9 +6978,22 @@ export class Indexer {
 
     const isAllowedCandidate = (candidate: RankedCandidate): boolean =>
       matchesHardSearchFilters(candidate, options, this.projectRoot)
+      && (!this.isolatedGit || this.isFileInProjectRoot(candidate.metadata.filePath))
       && (options?.definitionIntent !== true || candidate.metadata.documentLocation?.kind !== "pdf");
-    const scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
-    const scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    const functionWrappers = options?.chunkType === "function"
+      ? new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
+        )
+      : undefined;
+    let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
+    let scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    if (functionWrappers) {
+      [scopedSemanticCandidates, scopedKeywordCandidates] =
+        await functionWrappers.filterLanes(scopedSemanticCandidates, scopedKeywordCandidates);
+    }
 
     if (this.config.scope !== "global" && branchChunkIds && !hasInitializedBranchCatalog) {
       this.logger.search("warn", "Branch prefilter skipped because branch catalog is empty", {
@@ -6727,9 +7012,11 @@ export class Indexer {
       limit: maxResults,
       hybridWeight: rankingHybridWeight,
       prioritizeSourcePaths,
+      onSoleDuplicate: functionWrappers?.onSoleDuplicate,
     });
     const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
+      requireRegularSource: functionWrappers !== undefined,
       hasIdentifierHints: identifierHints.length > 0,
       signal: options?.signal,
       setPhase: options?.setPhase,
@@ -6746,7 +7033,7 @@ export class Indexer {
     ) && (
       !sourceIntent || identifierHints.length === 0 || explicitIdentifierLookup
     );
-    const rescued = promoteIdentifierMatches(
+    let rescued = promoteIdentifierMatches(
       query,
       rerankedCombined,
       scopedSemanticCandidates,
@@ -6758,15 +7045,15 @@ export class Indexer {
 
     const union = unionCandidates(scopedSemanticCandidates, scopedKeywordCandidates);
 
-    const deterministicIdentifierLane = prioritizeIdentifierLanes
+    let deterministicIdentifierLane = prioritizeIdentifierLanes
       ? buildDeterministicIdentifierPass(query, union, maxResults, sourceIntent)
       : [];
 
-    const identifierLane = prioritizeIdentifierLanes
+    let identifierLane = prioritizeIdentifierLanes
       ? buildIdentifierDefinitionLane(query, union, maxResults, sourceIntent)
       : [];
 
-    const symbolLane = prioritizeIdentifierLanes
+    let symbolLane = prioritizeIdentifierLanes
       ? buildSymbolDefinitionLane(
           query,
           database,
@@ -6779,8 +7066,33 @@ export class Indexer {
             (options.directory?.trim().length ?? 0) > 0 ||
             (options.fileType?.trim().length ?? 0) > 0
           ),
+          this.enrolledStore !== undefined,
         )
       : [];
+
+    const minScore = this.config.search.minScore;
+    const passesFinalFilters = (candidate: RankedCandidate): boolean =>
+      (!this.isolatedGit || this.isFileInProjectRoot(candidate.metadata.filePath)) &&
+      matchesSearchFilters(candidate, options, minScore, this.projectRoot);
+    // Identifier lanes can restore a suppressed row, and with deterministic
+    // reranking disabled even the source-intent hybrid lane can carry both.
+    const deduplicateIdentifierLanes = identifierHints.length > 0 &&
+      (explicitIdentifierLookup || (sourceIntent && rerankTopN === 0));
+    if (functionWrappers && deduplicateIdentifierLanes) {
+      const identifierLanes = options?.definitionIntent === true
+        ? [symbolLane, deterministicIdentifierLane, identifierLane, rescued]
+        : [deterministicIdentifierLane, identifierLane, symbolLane, rescued];
+      const suppressed = await functionWrappers.excludeIdentifierDuplicates(
+        identifierHints, rerankedCombined, identifierLanes, passesFinalFilters, true,
+      );
+      if (suppressed) {
+        const keepBaseline = ({ id }: RankedCandidate): boolean => !suppressed.has(id);
+        deterministicIdentifierLane = deterministicIdentifierLane.filter(keepBaseline);
+        identifierLane = identifierLane.filter(keepBaseline);
+        symbolLane = symbolLane.filter(keepBaseline);
+        rescued = rescued.filter(keepBaseline);
+      }
+    }
 
     const prePrimaryLane = mergeTieredResults(deterministicIdentifierLane, identifierLane, maxResults * 4);
     // An explicit definition lookup can resolve to a symbol whose declaration
@@ -6799,10 +7111,8 @@ export class Indexer {
       ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
       : mergeTieredResults(primaryLane, rescued, maxResults * 4);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
-
-    const baseFiltered = tiered.filter((r) =>
-      matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot)
-    );
+    let baseFiltered = tiered.filter(passesFinalFilters);
+    if (functionWrappers) baseFiltered = await functionWrappers.filter(baseFiltered);
 
     let communityRanked = baseFiltered;
     if (this.config.search.communityBoost > 0) {
@@ -6825,26 +7135,33 @@ export class Indexer {
         });
       }
     }
-
-    // Source-path preference must retain text-fallback blocks. Declaration-only
-    // eligibility belongs to explicit identifier lookups, not conceptual lanes.
-    const implementationOnly = communityRanked.filter((r) =>
+    const isImplementationResult = (r: RankedCandidate): boolean =>
       isLikelyImplementationPath(r.metadata.filePath) &&
-      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType))
-    );
+      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType));
+    const implementationOnly = communityRanked.filter(isImplementationResult);
+    const preferImplementation = sourceIntent && hasCodeHints && implementationOnly.length > 0;
+    const filtered = (preferImplementation ? implementationOnly : communityRanked).slice(0, maxResults);
 
-    const filtered = (sourceIntent && hasCodeHints && implementationOnly.length > 0
-      ? implementationOnly
-      : communityRanked
-    ).slice(0, maxResults);
-
-    const identifierFallback = (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0)
-      ? buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
-        .filter((r) => matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot))
-        .slice(0, maxResults)
-      : [];
+    let identifierFallback: RankedCandidate[] = [];
+    if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
+      const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true, false, this.enrolledStore !== undefined)
+        .filter(passesFinalFilters);
+      if (functionWrappers) {
+        // This fresh DB lane has not gone through hybrid duplicate handling.
+        const suppressed = sourceIntent || explicitIdentifierLookup
+          ? await functionWrappers.excludeIdentifierDuplicates(identifierHints, [], [candidates], passesFinalFilters, true)
+          : undefined;
+        const baseline = suppressed ? candidates.filter(({ id }) => !suppressed.has(id)) : candidates;
+        identifierFallback = (await functionWrappers.filter(baseline)).slice(0, maxResults);
+      } else {
+        identifierFallback = candidates.slice(0, maxResults);
+      }
+    }
 
     const finalResults = filtered.length > 0 ? filtered : identifierFallback;
+    functionWrappers?.appendDistinctPartners(finalResults, maxResults, (candidate) =>
+      passesFinalFilters(candidate) && (!preferImplementation || isImplementationResult(candidate)),
+    );
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {
@@ -6885,7 +7202,12 @@ export class Indexer {
         let contextEndLine = r.metadata.endLine;
         const resolvedFilePath = this.resolveStoredFilePath(r.metadata.filePath);
 
-        if (!metadataOnly && this.config.search.includeContext && r.metadata.documentLocation) {
+        if (!metadataOnly && this.config.search.includeContext && this.enrolledStore) {
+          // Published text only: the durable chunk row holds the bytes that were indexed.
+          const sourceText = r.metadata.sourceText ?? database.getChunk(r.id)?.sourceText;
+          if (sourceText === undefined) throw new EnrolledPublicationError("unproven_search_content", null);
+          content = sourceText;
+        } else if (!metadataOnly && this.config.search.includeContext && r.metadata.documentLocation) {
           content = r.metadata.sourceText ?? "[Extracted PDF text unavailable]";
         } else if (!metadataOnly && this.config.search.includeContext) {
           try {
@@ -6894,6 +7216,7 @@ export class Indexer {
               resolvedFilePath,
               options?.contextLines ?? this.config.search.contextLines,
               markupContentCache,
+              functionWrappers !== undefined,
             );
             content = snippet.content;
             contextStartLine = snippet.startLine;
@@ -6939,7 +7262,9 @@ export class Indexer {
       shouldPrefilterByBranch ? branchChunkIds : null,
       temporalChunkIds,
     );
-    const nativeScores = indexedMetadata ? invertedIndex.search(query, normalizedLimit) : undefined;
+    const nativeScores = this.enrolledStore && allowedChunkIds
+      ? invertedIndex.searchScoped(query, normalizedLimit, [...allowedChunkIds])
+      : indexedMetadata ? invertedIndex.search(query, normalizedLimit) : undefined;
     if (nativeScores && nativeScores.size >= normalizedLimit) onCandidateCap?.();
     const scoreEntries = nativeScores
       ? Array.from(nativeScores).filter(([chunkId]) => !allowedChunkIds || allowedChunkIds.has(chunkId))
@@ -6995,7 +7320,7 @@ export class Indexer {
         if (isStructural) indexedChunkCount = database.getChunkCount();
         const hasBranchData = branchReadiness.activeCatalogChunkCount > 0
           || (branchReadiness.state === "legacy" && indexedChunkCount > 0);
-        migrationRequired = hasBranchData && !this.areBranchMigrationVersionsCurrent(database);
+        migrationRequired = !this.enrolledStore && hasBranchData && !this.areBranchMigrationVersionsCurrent(database);
       } catch (error) {
         const message = this.getDatabaseReadIssueMessage();
         statusReadIssues.push(this.createReadIssue("database", message));
@@ -7008,7 +7333,7 @@ export class Indexer {
     const readinessWarning = (!branchReadiness || branchReadiness.state === "ready" || branchReadiness.state === "legacy")
       ? ""
       : branchReadiness.warning ?? "";
-    const checkoutBranch = this.branchNameOverride ? undefined : getBranchOrDefault(this.materializedProjectRoot);
+    const checkoutBranch = this.branchNameOverride ? undefined : this.isolatedGit?.branch ?? getBranchOrDefault(this.materializedProjectRoot);
     const checkoutMismatch = checkoutBranch !== undefined && checkoutBranch !== this.currentBranch;
     const checkoutWarning = checkoutMismatch
       ? `This reader targets branch "${this.currentBranch}", but the checkout is "${checkoutBranch}". Restart the host or run index_codebase normally to refresh branch state before relying on retrieval.`
@@ -7020,6 +7345,7 @@ export class Indexer {
       .filter((message) => message.length > 0)
       .join(" ");
     const hasBlockingReadIssue = statusReadIssues.some((issue) => issue.blocking);
+    if (this.isolatedGit && hasBlockingReadIssue) throw new Error("Isolated catalog backing storage is unavailable");
     const indexed = indexedChunkCount > 0
       && !hasBlockingReadIssue
       && !checkoutMismatch
@@ -7047,6 +7373,19 @@ export class Indexer {
 
   async getIndexFreshness(options: IndexOperationOptions = {}): Promise<IndexFreshnessResult> {
     throwIfOperationAborted(options.signal);
+    if (this.enrolledStore) {
+      return this.withEnrolledRead(async () => {
+        const { database, compatibility } = await this.ensureInitialized();
+        if (database.getMetadata("schema_version") !== "10") return { readable: false, current: false, reason: "missing" };
+        if (!compatibility.compatible) return { readable: true, current: false, reason: "incompatible" };
+        return enrolledFreshness(
+          database.enrolledScope(this.getCanonicalPath(this.projectRoot), this.getBranchCatalogKey()),
+          await this.discoverEnrolledFiles(options.signal),
+          { policy: this.enrolledSelectionPolicy(), commit: this.isolatedGit!.commit },
+          options.signal,
+        );
+      });
+    }
     await options.setPhase?.("scanning");
     await options.heartbeat?.();
     throwIfOperationAborted(options.signal);
@@ -7201,6 +7540,25 @@ export class Indexer {
     });
   }
 
+  private resetCompleteClearMetadata(database: Database, originatingProjectRoot?: string): void {
+    database.deleteMetadata("index.embeddingContract");
+    database.deleteMetadata("index.version");
+    database.deleteMetadata("index.pathStorageVersion");
+    database.deleteMetadata("index.embeddingProvider");
+    database.deleteMetadata("index.embeddingModel");
+    database.deleteMetadata("index.embeddingDimensions");
+    database.deleteMetadata("index.embeddingStrategyVersion");
+    // Global recovery resolves the origin here, after the shared keys have been deleted.
+    const projectIdentityHash = originatingProjectRoot === undefined
+      ? this.projectIdentityHash
+      : this.getProjectIdentityHash(originatingProjectRoot);
+    database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey(projectIdentityHash));
+    database.deleteMetadata(this.getProjectForceReembedMetadataKey(projectIdentityHash));
+    database.deleteMetadata(this.getLegacyMigrationMetadataKey(projectIdentityHash));
+    database.deleteMetadata("index.createdAt");
+    database.deleteMetadata("index.updatedAt");
+  }
+
   private clearGlobalIndexDataUnlocked(projectRoot = this.projectRoot): void {
     const { store, invertedIndex, database } = this.requireLoadedIndexState();
     const clearedBranchKeys = database.getAllBranches();
@@ -7221,19 +7579,7 @@ export class Indexer {
     }
     this.clearFailedBatchState();
 
-    database.deleteMetadata("index.version");
-    database.deleteMetadata("index.pathStorageVersion");
-    database.deleteMetadata("index.embeddingProvider");
-    database.deleteMetadata("index.embeddingModel");
-    database.deleteMetadata("index.embeddingDimensions");
-    database.deleteMetadata("index.embeddingContract");
-    database.deleteMetadata("index.embeddingStrategyVersion");
-    const projectIdentityHash = this.getProjectIdentityHash(projectRoot);
-    database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey(projectIdentityHash));
-    database.deleteMetadata(this.getProjectForceReembedMetadataKey(projectIdentityHash));
-    database.deleteMetadata(this.getLegacyMigrationMetadataKey(projectIdentityHash));
-    database.deleteMetadata("index.createdAt");
-    database.deleteMetadata("index.updatedAt");
+    this.resetCompleteClearMetadata(database, projectRoot);
 
     this.indexCompatibility = this.config.indexing.mode === "structural"
       ? { compatible: true }
@@ -7368,18 +7714,7 @@ export class Indexer {
       this.publishClearedStructuralKeywordCatalog(invertedIndex, database);
     }
 
-    database.deleteMetadata("index.version");
-    database.deleteMetadata("index.pathStorageVersion");
-    database.deleteMetadata("index.embeddingProvider");
-    database.deleteMetadata("index.embeddingModel");
-    database.deleteMetadata("index.embeddingDimensions");
-    database.deleteMetadata("index.embeddingContract");
-    database.deleteMetadata("index.embeddingStrategyVersion");
-    database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey());
-    database.deleteMetadata(this.getProjectForceReembedMetadataKey());
-    database.deleteMetadata(this.getLegacyMigrationMetadataKey());
-    database.deleteMetadata("index.createdAt");
-    database.deleteMetadata("index.updatedAt");
+    this.resetCompleteClearMetadata(database);
 
     this.indexCompatibility = this.config.indexing.mode === "structural"
       ? { compatible: true }
@@ -7551,6 +7886,10 @@ export class Indexer {
   }
 
   async retryFailedBatches(): Promise<{ succeeded: number; failed: number; remaining: number }> {
+    if (this.enrolledStore) {
+      const stats = await this.enrolledIndex(new AbortController().signal);
+      return { succeeded: stats.indexedChunks, failed: stats.failedChunks, remaining: stats.failedChunks };
+    }
     if (this.config.indexing.mode === "structural") {
       return { succeeded: 0, failed: 0, remaining: 0 };
     }
@@ -7664,7 +8003,7 @@ export class Indexer {
         database.beginWriteTransaction();
         try {
           this.publishCommittedEmbeddingStrategy(database, "complete");
-          this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+          this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), true);
           database.commitWriteTransaction();
         } catch (error) {
           try {
@@ -7684,6 +8023,12 @@ export class Indexer {
   }
 
   getFailedBatchesCount(): number {
+    if (this.enrolledStore) {
+      if (!this.enrolledReader || !this.database) throw new Error("Retry counts require an enrolled publication observation");
+      return this.database.getMetadata("schema_version") === "10"
+        ? validateEnrolledScope(this.database.enrolledScope(this.getCanonicalPath(this.projectRoot), this.getBranchCatalogKey())).failedBatches
+        : 0;
+    }
     const roots = this.config.scope === "global" ? this.getScopedRoots() : null;
     const latestById = new Map<string, FailedChunkRecordMetadata>();
     for (const batch of this.loadSerializedFailedBatches()) {
@@ -7721,13 +8066,7 @@ export class Indexer {
 
   refreshBranchInfo(): void {
     const previousBranch = this.currentBranch;
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
 
     if (this.currentBranch !== previousBranch) {
       this.refreshRuntimeArtifactPaths();
@@ -7830,15 +8169,9 @@ export class Indexer {
       });
     }
 
-    const rerankTopN = this.config.search.rerankTopN;
+    const functionOnly = options?.chunkType === "function";
 
-    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
-      rerankTopN,
-      limit,
-      prioritizeSourcePaths: false,
-    });
-
-    const filtered = ranked.filter((r) => {
+    const isAllowedCandidate = (r: RankedCandidate): boolean => {
       if (r.score < this.config.search.minScore) return false;
 
       if (excludedStoredFile) {
@@ -7846,7 +8179,31 @@ export class Indexer {
       }
 
       return matchesHardSearchFilters(r, options, this.projectRoot);
-    }).slice(0, limit);
+    };
+
+    const functionWrappers = functionOnly
+      ? new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
+        )
+      : undefined;
+    // Prove only candidates that could pass the final filter, but rank the
+    // original pool, including ineligible rows.
+    const eligible = functionWrappers && new Set(
+      (await functionWrappers.filter(semanticCandidates.filter(isAllowedCandidate))).map(({ id }) => id),
+    );
+    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
+      rerankTopN: this.config.search.rerankTopN,
+      limit,
+      prioritizeSourcePaths: false,
+      onSoleDuplicate: functionWrappers?.onSoleDuplicate,
+    });
+    const filtered = ranked.filter(eligible ? ({ id }) => eligible.has(id) : isAllowedCandidate).slice(0, limit);
+    if (eligible) {
+      functionWrappers?.appendDistinctPartners(filtered, limit, ({ id }) => eligible.has(id));
+    }
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {
@@ -7879,6 +8236,7 @@ export class Indexer {
               resolvedFilePath,
               0,
               markupContentCache,
+              functionOnly,
             );
             content = snippet.content;
           } catch {
@@ -7982,21 +8340,6 @@ export class Indexer {
     return results;
   }
 
-  async findCallPath(fromName: string, toName: string, maxDepth?: number): Promise<PathHopData[]> {
-    const { database, readIssues } = await this.ensureInitialized();
-    this.requireReadableComponents(readIssues, "database");
-    let shortest: PathHopData[] = [];
-
-    for (const branchKey of this.getBranchCatalogKeys()) {
-      const path = database.findShortestPath(fromName, toName, branchKey, maxDepth);
-      if (path.length > 0 && (shortest.length === 0 || path.length < shortest.length)) {
-        shortest = path;
-      }
-    }
-
-    return shortest.map((hop) => this.resolveFilePathRecord(hop));
-  }
-
   async findCallPathBySymbolIds(
     fromSymbolId: string,
     toSymbolId: string,
@@ -8075,14 +8418,20 @@ export class Indexer {
     return shortest.map((hop) => this.resolveFilePathRecord(hop));
   }
 
-  async getCallGraphSymbols(options: IndexOperationOptions = {}): Promise<SymbolData[]> {
+  async getCallGraphSymbols(options: IndexOperationOptions & {
+    filterByBranch?: boolean;
+  } = {}): Promise<SymbolData[]> {
     throwIfOperationAborted(options.signal);
     const { database, readIssues } = await this.ensureInitialized();
     throwIfOperationAborted(options.signal);
     this.requireReadableComponents(readIssues, "database");
     const symbols = new Map<string, SymbolData>();
+    // Graph callers use the active catalog; eval can explicitly request its search branch policy.
+    const branchKeys = options.filterByBranch === undefined || this.shouldFilterRetrievalByBranch(options.filterByBranch)
+      ? this.getBranchCatalogKeys()
+      : database.getAllBranches();
 
-    for (const branchKey of this.getBranchCatalogKeys()) {
+    for (const branchKey of branchKeys) {
       throwIfOperationAborted(options.signal);
       for (const symbol of database.getSymbolsForBranch(branchKey)) {
         throwIfOperationAborted(options.signal);

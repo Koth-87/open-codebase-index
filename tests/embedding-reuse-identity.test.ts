@@ -134,6 +134,7 @@ describe("persisted embedding reuse identity", () => {
       inputs.length = 0;
       expect((await b.index()).failedChunks).toBe(0);
       expect(inputs).toEqual([]);
+      expect((await b.getStatus()).retiredVectorCount).toBe(status.retiredVectorCount);
       const after = catalog();
       expect(after.shared).toEqual(before.shared);
       expect(after.members[aKey]).toEqual(before.members[aKey]);

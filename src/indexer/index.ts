@@ -3074,19 +3074,26 @@ export class Indexer {
     let cachedChunkCount = 0;
     if (options.reuseCachedEmbeddings && !options.forceReembed) {
       const missingHashes = new Set(options.database.getMissingEmbeddings(chunks.map((chunk) => chunk.contentHash)));
+      const cachedIds = chunks.filter(chunk => !missingHashes.has(chunk.contentHash)).map(chunk => chunk.id);
+      const active = cachedIds.length ? options.store.getMetadataBatch(cachedIds) : undefined;
       for (const chunk of chunks) {
         if (missingHashes.has(chunk.contentHash)) {
           chunksNeedingEmbedding.push(chunk);
           continue;
         }
 
-        const embeddingBuffer = options.database.getEmbedding(chunk.contentHash);
-        if (!embeddingBuffer) {
-          chunksNeedingEmbedding.push(chunk);
-          continue;
+        // A second catalog may reference the exact same active node. Reinserting
+        // it would grow the graph even though no embedding input changed.
+        const existing = active?.get(chunk.id);
+        if (!existing || existing.embeddingKey !== chunk.contentHash ||
+          JSON.stringify(existing) !== JSON.stringify(chunk.metadata)) {
+          const embeddingBuffer = options.database.getEmbedding(chunk.contentHash);
+          if (!embeddingBuffer) {
+            chunksNeedingEmbedding.push(chunk);
+            continue;
+          }
+          options.store.add(chunk.id, Array.from(bufferToFloat32Array(embeddingBuffer)), chunk.metadata);
         }
-
-        options.store.add(chunk.id, Array.from(bufferToFloat32Array(embeddingBuffer)), chunk.metadata);
         options.invertedIndex.removeChunk(chunk.id);
         options.invertedIndex.addChunk(chunk.id, chunk.content);
         options.onSucceeded?.([chunk]);

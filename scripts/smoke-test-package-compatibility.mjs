@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -58,22 +58,64 @@ function run(command, commandArgs, cwd, env) {
   return result.stdout;
 }
 
+function npmInvocation() {
+  const candidates = [
+    process.env.npm_execpath,
+    path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && /\.[cm]?js$/.test(candidate) && existsSync(candidate)) {
+      return { command: process.execPath, args: [candidate] };
+    }
+  }
+  if (process.platform === "win32") {
+    throw new Error("Cannot locate npm-cli.js; run this harness through npm or a standard Node.js installation");
+  }
+  return { command: "npm", args: [] };
+}
+
+function runNpm(commandArgs, cwd, env) {
+  const { command, args } = npmInvocation();
+  return run(command, [...args, ...commandArgs], cwd, env);
+}
+
 function childEnvironment(root) {
   const home = path.join(root, "home");
+  const temp = path.join(root, "tmp");
   const env = {
     PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ""}`,
     HOME: home, XDG_CONFIG_HOME: path.join(home, "config"), XDG_CACHE_HOME: path.join(home, "cache"),
     XDG_DATA_HOME: path.join(home, "data"), XDG_STATE_HOME: path.join(home, "state"),
-    TMPDIR: path.join(root, "tmp"), LANG: "en_US.UTF-8", CI: "true",
+    TMPDIR: temp, LANG: "en_US.UTF-8", CI: "true",
     NODE_PATH: "", NODE_OPTIONS: "", npm_config_userconfig: path.join(home, "npmrc"),
     npm_config_globalconfig: path.join(home, "global-npmrc"), npm_config_cache: path.join(home, "npm-cache"),
     npm_config_registry: "https://registry.npmjs.org/", npm_config_update_notifier: "false",
   };
-  for (const directory of [home, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME, env.XDG_DATA_HOME, env.XDG_STATE_HOME, env.TMPDIR]) {
-    mkdirSync(directory, { recursive: true });
+  if (process.platform === "win32") {
+    env.TEMP = temp;
+    env.TMP = temp;
+    env.USERPROFILE = home;
+    env.APPDATA = path.join(home, "AppData", "Roaming");
+    env.LOCALAPPDATA = path.join(home, "AppData", "Local");
+    for (const name of ["SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "SYSTEMDRIVE"]) {
+      if (process.env[name] !== undefined) env[name] = process.env[name];
+    }
   }
+  const directories = [
+    home, env.XDG_CONFIG_HOME, env.XDG_CACHE_HOME, env.XDG_DATA_HOME, env.XDG_STATE_HOME, temp, env.npm_config_cache,
+  ];
+  if (process.platform === "win32") directories.push(env.APPDATA, env.LOCALAPPDATA);
+  for (const directory of directories) mkdirSync(directory, { recursive: true });
   for (const file of [env.npm_config_userconfig, env.npm_config_globalconfig]) writeFileSync(file, "", { flag: "wx" });
   return env;
+}
+
+function fileUrlFor(resolved, base) {
+  if (process.platform !== "win32" || !resolved.includes("\\")) {
+    return new URL(resolved, pathToFileURL(`${base}${path.sep}`)).href;
+  }
+  const spec = resolved.startsWith("file:") ? resolved.slice("file:".length) : resolved;
+  return pathToFileURL(path.isAbsolute(spec) ? spec : path.resolve(base, spec)).href;
 }
 
 function dependencies(lock, packageName) {
@@ -84,12 +126,12 @@ function dependencies(lock, packageName) {
 
 function installArtifact(artifact, consumer, env) {
   assert.equal(integrity(readFileSync(artifact.tarball)), artifact.integrity, `Archive changed: ${artifact.name}`);
-  run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", artifact.tarball], consumer, env);
+  runNpm(["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", artifact.tarball], consumer, env);
   const lock = JSON.parse(readFileSync(path.join(consumer, "package-lock.json"), "utf8"));
   const entry = lock.packages[`node_modules/${artifact.name}`];
   assert.equal(entry.version, artifact.version);
   assert.equal(entry.integrity, artifact.integrity, "npm did not install the requested artifact integrity");
-  assert.equal(new URL(entry.resolved, pathToFileURL(`${consumer}${path.sep}`)).href, pathToFileURL(artifact.tarball).href,
+  assert.equal(fileUrlFor(entry.resolved, consumer), pathToFileURL(artifact.tarball).href,
     "npm did not resolve the requested local tarball");
   const installedRoot = path.join(consumer, "node_modules", artifact.name);
   const installed = JSON.parse(readFileSync(path.join(installedRoot, "package.json"), "utf8"));
@@ -97,7 +139,7 @@ function installArtifact(artifact, consumer, env) {
   assert.equal(installed.name, artifact.name);
   assert.equal(installed.version, artifact.version);
   assert.deepEqual(installed, packed, "Installed manifest differs from the archive");
-  const entries = run("tar", ["-tzf", artifact.tarball], consumer, env).toString().trim().split("\n");
+  const entries = run("tar", ["-tzf", artifact.tarball], consumer, env).toString().trim().split(/\r?\n/);
   const runtimeEntries = entries.filter((entryPath) => /^package\/dist\/.*\.(?:js|cjs)$/.test(entryPath)
     || (entryPath.startsWith("package/native/") && entryPath.endsWith(".node")
       && entryPath.includes(`${process.platform}-${process.arch}`)));
@@ -119,13 +161,25 @@ function installArtifact(artifact, consumer, env) {
     rmSync(archiveRoot, { recursive: true, force: true });
   }
   const binaryName = `${artifact.name}-mcp`;
-  const binary = path.join(consumer, "node_modules", ".bin", binaryName);
-  assert.equal(realpathSync(binary), realpathSync(path.join(installedRoot, installed.bin[binaryName])));
+  const suffix = process.platform === "win32" ? ".cmd" : "";
+  const binary = path.join(consumer, "node_modules", ".bin", `${binaryName}${suffix}`);
+  assert.equal(typeof installed.bin?.[binaryName], "string", `Installed ${artifact.name} lacks bin ${binaryName}`);
+  const binTarget = path.resolve(installedRoot, installed.bin[binaryName]);
+  assert.ok(lstatSync(binTarget).isFile(), "MCP entrypoint is not a regular file");
+  if (process.platform === "win32") {
+    assert.ok(lstatSync(binary).isFile(), "Installed MCP command shim is not a regular file");
+  } else {
+    assert.equal(realpathSync(binary), realpathSync(binTarget));
+  }
   assert.ok(runtimeHashes[installed.bin[binaryName].replace(/^\.\//, "")], "MCP entrypoint was not byte-verified");
+  // Node cannot launch a .cmd shim without a shell; run the packed entrypoint directly.
+  const invocation = process.platform === "win32"
+    ? { command: process.execPath, args: [binTarget] }
+    : { command: binary, args: [] };
   return {
-    binary, lock,
+    binary, invocation, lock,
     evidence: { name: installed.name, version: installed.version, tarball: artifact.tarball, integrity: artifact.integrity,
-      registryUrl: artifact.url, lockResolved: entry.resolved, runtimeHashes },
+      registryUrl: artifact.url, lockResolved: entry.resolved, binary, invokedCommand: invocation.command, runtimeHashes },
   };
 }
 
@@ -167,9 +221,9 @@ async function startProvider() {
   return { server, state, baseUrl: `http://127.0.0.1:${server.address().port}/v1` };
 }
 
-async function session(binary, project, config, env, evidence, action) {
+async function session(invocation, project, config, env, evidence, action) {
   const transport = new StdioClientTransport({
-    command: binary, args: ["--project", project, "--config", config, "--host", "jcode"],
+    command: invocation.command, args: [...invocation.args, "--project", project, "--config", config, "--host", "jcode"],
     cwd: project, env, stderr: "pipe",
   });
   const client = new Client({ name: "artifact-replacement-compatibility", version: "1.0.0" });
@@ -238,14 +292,14 @@ async function checkIdentity(baseline, candidate, root, evidence) {
       reranker: { enabled: false },
     }));
     evidence.baselineIndex = {};
-    await session(published.binary, project, config, env, evidence.baselineIndex, async (call) => {
+    await session(published.invocation, project, config, env, evidence.baselineIndex, async (call) => {
       await call("index_status");
       await call("index_codebase");
     });
     assert.ok(provider.state.sourceInputs > 0, "Baseline did not embed the fixture source");
     provider.state.allowSourceInputs = false;
     evidence.baselineReopen = {};
-    await session(published.binary, project, config, env, evidence.baselineReopen, async (call) => {
+    await session(published.invocation, project, config, env, evidence.baselineReopen, async (call) => {
       evidence.baselineReopen.match = await findFixture(call, "compatibilityRetainedSymbol", "retained.ts", "baseline-v1");
     });
     const replacement = installArtifact(candidate, consumer, env);
@@ -263,7 +317,7 @@ async function checkIdentity(baseline, candidate, root, evidence) {
     }
     evidence.candidateBeforeIndex = {};
     const sourceInputsBeforeRead = provider.state.sourceInputs;
-    await session(replacement.binary, project, config, env, evidence.candidateBeforeIndex, async (call) => {
+    await session(replacement.invocation, project, config, env, evidence.candidateBeforeIndex, async (call) => {
       evidence.candidateBeforeIndex.match = await findFixture(call, "compatibilityRetainedSymbol", "retained.ts", "baseline-v1");
     });
     assert.equal(provider.state.sourceInputs, sourceInputsBeforeRead, "Candidate re-embedded source before persisted-index read");
@@ -274,7 +328,7 @@ async function checkIdentity(baseline, candidate, root, evidence) {
     writeFileSync(path.join(project, "added.ts"), source("compatibilityAddedSymbol", "candidate-added"), { flag: "wx" });
     provider.state.allowSourceInputs = true;
     evidence.candidateUpdate = {};
-    await session(replacement.binary, project, config, env, evidence.candidateUpdate, async (call) => {
+    await session(replacement.invocation, project, config, env, evidence.candidateUpdate, async (call) => {
       await call("index_codebase");
       evidence.candidateUpdate.retained = await findFixture(call, "compatibilityRetainedSymbol", "retained.ts", "candidate-v2");
       evidence.candidateUpdate.added = await findFixture(call, "compatibilityAddedSymbol", "added.ts", "candidate-added");
@@ -283,7 +337,7 @@ async function checkIdentity(baseline, candidate, root, evidence) {
     provider.state.allowSourceInputs = false;
     const sourceInputsBeforeReopen = provider.state.sourceInputs;
     evidence.candidateReopen = {};
-    await session(replacement.binary, project, config, env, evidence.candidateReopen, async (call) => {
+    await session(replacement.invocation, project, config, env, evidence.candidateReopen, async (call) => {
       evidence.candidateReopen.retained = await findFixture(call, "compatibilityRetainedSymbol", "retained.ts", "candidate-v2");
       evidence.candidateReopen.added = await findFixture(call, "compatibilityAddedSymbol", "added.ts", "candidate-added");
     });

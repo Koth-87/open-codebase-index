@@ -30,6 +30,27 @@ const lock = JSON.parse(readFileSync(path.join(repositoryRoot, "package-lock.jso
 let commandNumber = 0;
 console.log(`Packed smoke evidence: ${scratchRoot}`);
 
+function npmInvocation() {
+  const candidates = [
+    process.env.npm_execpath,
+    path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && /\.[cm]?js$/.test(candidate) && existsSync(candidate)) {
+      return { command: process.execPath, args: [candidate] };
+    }
+  }
+  if (process.platform === "win32") {
+    throw new Error("Cannot locate npm-cli.js; run this harness through npm or a standard Node.js installation");
+  }
+  return { command: "npm", args: [] };
+}
+
+function runNpm(args, cwd) {
+  const { command, args: prefix } = npmInvocation();
+  return run(command, [...prefix, ...args], cwd);
+}
+
 function run(command, args, cwd) {
   const started = new Date().toISOString();
   const result = spawnSync(command, args, {
@@ -48,17 +69,17 @@ function run(command, args, cwd) {
   return result.stdout;
 }
 
-async function smokeMcpBinary(executable, projectRoot, configPath) {
+async function smokeMcpBinary(invocation, projectRoot, configPath) {
   for (const flag of ["--help", "-h"]) {
     for (const options of [
       [],
       ["--config", path.join(projectRoot, "missing.json"), "--host", "invalid-host", "--mcp-idle-timeout", "invalid"],
       ["--config", path.join(projectRoot, "invalid.json"), "--host", "codex", "--mcp-idle-timeout", "1"],
     ]) {
-      const args = [...options, flag];
+      const args = [...invocation.args, ...options, flag];
       const started = Date.now();
       const result = await new Promise((resolve, reject) => {
-        const child = spawn(executable, args, {
+        const child = spawn(invocation.command, args, {
           cwd: projectRoot, stdio: ["pipe", "pipe", "pipe"],
           env: { ...process.env, NODE_PATH: "", NODE_OPTIONS: "" },
         });
@@ -75,20 +96,20 @@ async function smokeMcpBinary(executable, projectRoot, configPath) {
         });
       });
       writeFileSync(path.join(scratchRoot, `command-${++commandNumber}.json`), JSON.stringify({
-        command: executable, args, cwd: projectRoot, elapsedMs: Date.now() - started, stdinHeldOpen: true, ...result,
+        command: invocation.command, args, shim: invocation.shim, cwd: projectRoot, elapsedMs: Date.now() - started, stdinHeldOpen: true, ...result,
       }, null, 2), { flag: "wx", mode: 0o600 });
       assert.equal(result.status, 0, JSON.stringify(result));
       assert.equal(result.signal, null);
       assert.equal(result.stderr, "");
       for (const text of ["Usage:", "open-codebase-index-mcp", "opencode-codebase-index-mcp",
         "--project", "--config", "--host", "--mcp-idle-timeout", "index", "eval", "visualize"]) {
-        assert.ok(result.stdout.includes(text), `Missing ${text} in ${executable} ${flag}`);
+        assert.ok(result.stdout.includes(text), `Missing ${text} in ${invocation.shim} ${flag}`);
       }
     }
   }
 
   const transport = new StdioClientTransport({
-    command: executable, args: ["--project", projectRoot, "--config", configPath, "--host", "jcode"],
+    command: invocation.command, args: [...invocation.args, "--project", projectRoot, "--config", configPath, "--host", "jcode"],
     cwd: projectRoot, stderr: "pipe",
   });
   const client = new Client({ name: "packed-cli-smoke", version: "1.0.0" });
@@ -103,7 +124,8 @@ async function smokeMcpBinary(executable, projectRoot, configPath) {
     const status = await client.callTool({ name: "index_status", arguments: {} });
     assert.notEqual(status.isError, true, JSON.stringify(status));
     writeFileSync(path.join(scratchRoot, `command-${++commandNumber}.json`), JSON.stringify({
-      command: executable, initialize: client.getServerVersion(), tools: listed.tools.map((tool) => tool.name), status,
+      command: invocation.command, args: [...invocation.args, "--project", projectRoot, "--config", configPath, "--host", "jcode"],
+      shim: invocation.shim, initialize: client.getServerVersion(), tools: listed.tools.map((tool) => tool.name), status,
     }, null, 2), { flag: "wx", mode: 0o600 });
   } finally {
     clearTimeout(timer);
@@ -114,6 +136,17 @@ async function smokeMcpBinary(executable, projectRoot, configPath) {
 function binaryPath(installRoot, binaryName) {
   const suffix = process.platform === "win32" ? ".cmd" : "";
   return path.join(installRoot, "node_modules", ".bin", `${binaryName}${suffix}`);
+}
+
+function binaryInvocation(installRoot, packageRoot, installed, binaryName) {
+  const shim = binaryPath(installRoot, binaryName);
+  const target = installed.bin?.[binaryName];
+  assert.equal(typeof target, "string", `Packed package ${installed.name} has no ${binaryName} bin entry`);
+  const script = path.resolve(packageRoot, target);
+  assert.ok(lstatSync(script).isFile(), `Packed bin target is not a file: ${target}`);
+  if (process.platform !== "win32") return { shim, command: shim, args: [] };
+  // Node cannot launch a .cmd shim without a shell; run the packed entrypoint directly.
+  return { shim, command: process.execPath, args: [script] };
 }
 
 async function smokeIdentity(identity, expectedBinaries) {
@@ -138,7 +171,7 @@ async function smokeIdentity(identity, expectedBinaries) {
   ], repositoryRoot);
   stagePackedDependencies(repositoryRoot, stageRoot);
 
-  const packOutput = JSON.parse(run("npm", ["pack", "--ignore-scripts", "--json"], stageRoot));
+  const packOutput = JSON.parse(runNpm(["pack", "--ignore-scripts", "--json"], stageRoot));
   assert.ok(Array.isArray(packOutput) && packOutput.length === 1, "Expected one packed identity");
   const packed = packOutput.find((entry) => entry.name === identity.packageName && entry.version === manifest.version);
   assert.ok(packed, "Pack result identity/version does not match the staged package");
@@ -150,7 +183,7 @@ async function smokeIdentity(identity, expectedBinaries) {
   writeFileSync(path.join(scratchRoot, `pack-${identity.packageName}.json`), JSON.stringify(packOutput, null, 2),
     { flag: "wx", mode: 0o600 });
   writeFileSync(path.join(installRoot, "package.json"), "{\"private\":true}\n", { flag: "wx", mode: 0o600 });
-  run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", tarballPath,
+  runNpm(["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", tarballPath,
     `typescript@${lock.packages["node_modules/typescript"].version}`,
     `@types/node@${lock.packages["node_modules/@types/node"].version}`], installRoot);
   const consumerManifest = JSON.parse(readFileSync(path.join(installRoot, "package.json"), "utf8"));
@@ -229,11 +262,11 @@ async function smokeIdentity(identity, expectedBinaries) {
     ];
     const preexisting = expectedLayout === "nested";
     if (preexisting) {
-      run("npm", [...installArgs, ...hostDependencies], sdkInteropRoot);
+      runNpm([...installArgs, ...hostDependencies], sdkInteropRoot);
       writeFileSync(path.join(sdkInteropRoot, "host-only-lock.json"),
         readFileSync(path.join(sdkInteropRoot, "package-lock.json")), { flag: "wx" });
     }
-    run("npm", [...installArgs, tarballPath, ...(preexisting ? [] : hostDependencies)], sdkInteropRoot);
+    runNpm([...installArgs, tarballPath, ...(preexisting ? [] : hostDependencies)], sdkInteropRoot);
     const hostExternal = verifyPackedConsumerGraph(sdkInteropRoot, identity.packageName, { host: true });
     if (preexisting) {
       const before = JSON.parse(readFileSync(path.join(sdkInteropRoot, "host-only-lock.json"), "utf8"));
@@ -268,19 +301,19 @@ async function smokeIdentity(identity, expectedBinaries) {
   writeFileSync(path.join(projectRoot, "invalid.json"), JSON.stringify({ embeddingProvider: "invalid-help-provider" }));
 
   for (const binaryName of expectedBinaries) {
-    const executable = binaryPath(installRoot, binaryName);
-    if (!existsSync(executable)) {
+    const invocation = binaryInvocation(installRoot, installedRoot, installed, binaryName);
+    if (!existsSync(invocation.shim)) {
       throw new Error(`Packed package ${identity.packageName} is missing binary ${binaryName}`);
     }
 
     if (binaryName === "ocbi" || binaryName === "cbi") {
-      const help = run(executable, ["--help"], projectRoot);
+      const help = run(invocation.command, [...invocation.args, "--help"], projectRoot);
       assert.ok(help.includes("Usage: ocbi"), `Missing CLI help for ${binaryName}`);
     } else {
-      await smokeMcpBinary(executable, projectRoot, configPath);
+      await smokeMcpBinary(invocation, projectRoot, configPath);
     }
 
-    const result = run(executable, [
+    const result = run(invocation.command, [...invocation.args,
       "index",
       "--project",
       projectRoot,

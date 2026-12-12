@@ -9,11 +9,13 @@ import { retryTransientFilesystemOperation as retry } from "./transient-filesyst
 const KEY = "index.hybridPublication";
 const FILES = ["vectors", "vectors.meta.json", "inverted-index.json"] as const;
 const MANIFEST = "publication.json";
+export const RUNTIME_STATE_ARTIFACT_PATTERN = /^(?:file-hashes|failed-batches)(?:\.[a-f0-9]{16})?\.json$/;
 
 interface Publication {
   next: string;
   previous: string | null;
   present: boolean[];
+  runtime?: string[];
 }
 
 function snapshot(source: string, target: string): void {
@@ -33,7 +35,9 @@ function readManifest(backup: string): Publication {
   const record: Publication = JSON.parse(readFileSync(path.join(backup, MANIFEST), "utf8"));
   if (!record || typeof record.next !== "string" || !record.next || record.next === record.previous ||
     !(record.previous === null || typeof record.previous === "string") ||
-    !Array.isArray(record.present) || record.present.length !== FILES.length ||
+    (record.runtime !== undefined && (!Array.isArray(record.runtime) ||
+      record.runtime.some(name => typeof name !== "string" || !RUNTIME_STATE_ARTIFACT_PATTERN.test(name)))) ||
+    !Array.isArray(record.present) || record.present.length !== FILES.length + (record.runtime?.length ?? 0) ||
     record.present.some((value) => typeof value !== "boolean") || record.present[0] !== record.present[1]) {
     throw new Error("Invalid hybrid publication manifest. Retaining recovery evidence.");
   }
@@ -82,12 +86,13 @@ export function recoverPublication(root: string, owner: IndexLockOwner, logger: 
   mkdirSync(stage);
   try {
     if (!committed) {
-      const { present } = readManifest(backup);
+      const { present, runtime = [] } = readManifest(backup);
+      const names = [...FILES, ...runtime];
       // Validate and stage every file before altering even one live name.
-      for (const [i, name] of FILES.entries()) {
+      for (const [i, name] of names.entries()) {
         if (present[i]) snapshot(path.join(backup, name), path.join(stage, name));
       }
-      for (const [i, name] of FILES.entries()) {
+      for (const [i, name] of names.entries()) {
         const target = path.join(root, name);
         if (present[i]) retry(() => renameSync(path.join(stage, name), target));
         else if (existsSync(target)) retry(() => unlinkSync(target));
@@ -105,6 +110,7 @@ export function recoverPublication(root: string, owner: IndexLockOwner, logger: 
 export function publishHybrid(
   root: string, owner: IndexLockOwner, database: Database, logger: Logger,
   stageFiles: (stage: string) => void,
+  runtime: string[] = [],
 ): void {
   const backup = publicationBackup(root);
   if (existsSync(backup)) throw new Error("Previous hybrid publication still requires recovery.");
@@ -113,12 +119,17 @@ export function publishHybrid(
   mkdirSync(previous, { recursive: true });
   try {
     stageFiles(stage);
-    const present = FILES.map((name) => existsSync(path.join(root, name)));
+    if (runtime.some(name => !RUNTIME_STATE_ARTIFACT_PATTERN.test(name))) throw new Error("Invalid clear rollback path.");
+    const names = [...FILES, ...runtime];
+    const present = names.map((name) => existsSync(path.join(root, name)));
     if (present[0] !== present[1]) throw new Error("Cannot replace an incomplete vector publication.");
-    for (const [i, name] of FILES.entries()) {
-      if (present[i]) snapshot(path.join(root, name), path.join(previous, name));
+    for (const [i, name] of names.entries()) {
+      if (!present[i]) continue;
+      // Runtime files may be rewritten in place; only link immutable sidecars.
+      const copy = i < FILES.length ? snapshot : copyFileSync;
+      copy(path.join(root, name), path.join(previous, name));
     }
-    const record: Publication = { next: randomUUID(), previous: database.getMetadata(KEY), present };
+    const record: Publication = { next: randomUUID(), previous: database.getMetadata(KEY), present, runtime };
     writeFileSync(path.join(previous, MANIFEST), JSON.stringify(record), { flag: "wx" });
     retry(() => renameSync(previous, backup));
     for (const name of FILES) {

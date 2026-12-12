@@ -48,7 +48,7 @@ import type { SharedPrImpactArgs } from "../tools/contracts.js";
 import type { PrImpactResult } from "./pr-impact-types.js";
 import { UnsupportedIndexOperationError } from "./errors.js";
 export { UnsupportedIndexOperationError } from "./errors.js";
-import { publicationBackup, publishedDirectory, publishHybrid, recoverPublication } from "./hybrid-publication.js";
+import { publicationBackup, publishedDirectory, publishHybrid, recoverPublication, RUNTIME_STATE_ARTIFACT_PATTERN } from "./hybrid-publication.js";
 import { getChunkGitBlame, type GitBlameMetadata } from "./git-blame.js";
 import { analyzeQueryIntent, extractFilePathHint, isExplicitIdentifierLookup, stripFilePathHint } from "./intent-aware-ranking.js";
 import {
@@ -814,7 +814,6 @@ interface IndexCompatibility {
 const INDEX_METADATA_VERSION = "1";
 const PROJECT_PATH_STORAGE_VERSION = "2";
 const GLOBAL_PATH_STORAGE_VERSION = "1";
-const RUNTIME_STATE_ARTIFACT_PATTERN = /^(?:file-hashes|failed-batches)(?:\.[a-f0-9]{16})?\.json$/;
 type BranchMigrationVersionRecord = readonly [prefix: string, version: string];
 
 const BRANCH_MIGRATION_VERSIONS = {
@@ -2539,7 +2538,7 @@ export class Indexer {
     database.gcOrphanEmbeddings();
     database.gcOrphanChunks();
 
-    this.publishVectors(store, invertedIndex);
+    this.publishVectors(store, invertedIndex, true);
 
     return {
       removedChunkIds: removedChunkIdList,
@@ -3850,7 +3849,7 @@ export class Indexer {
     };
 
     const dbPath = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
-    const invertedIndexPath = path.join(isStructural ? this.indexPath : publishedDirectory(this.indexPath, dbPath), "inverted-index.json");
+    const invertedIndexPath = path.join(this.indexPath, "inverted-index.json");
 
     if (
       !isStructural && (
@@ -3896,11 +3895,11 @@ export class Indexer {
         ? (this.database?.hasChunks() ?? false)
         : (this.store?.count() ?? 0) > 0))
     ) {
-      if (existsSync(invertedIndexPath)) {
+      if (!isStructural || existsSync(invertedIndexPath)) {
         try {
-          const invertedIndex = new InvertedIndex(invertedIndexPath);
-          invertedIndex.load();
+          const invertedIndex = isStructural ? new InvertedIndex(invertedIndexPath) : this.loadPublishedKeywordIndex(dbPath);
           if (isStructural) {
+            invertedIndex.load();
             const hasChunks = this.database?.hasChunks() ?? false;
             const storedGeneration = this.database?.getMetadata("index.structuralGeneration") ?? null;
             const publishedGeneration = this.readStructuralPublishedGeneration();
@@ -4022,7 +4021,7 @@ export class Indexer {
     const vectorMetadataPath = `${storePath}.meta.json`;
     const dbPath = path.join(this.indexPath, "codebase.db");
     const readerDbPath = this.readOnlyDatabasePathOverride ?? dbPath;
-    const invertedIndexPath = path.join(mode === "reader" ? publishedDirectory(this.indexPath, readerDbPath) : this.indexPath, "inverted-index.json");
+    const invertedIndexPath = path.join(this.indexPath, "inverted-index.json");
     let dbIsNew = !existsSync(dbPath);
     let unreadableKeywordSnapshot = false;
     const readerArtifactFingerprint = mode === "reader"
@@ -4099,20 +4098,11 @@ export class Indexer {
         this.store = new VectorStore(storePath, dimensions);
       }
 
-      this.invertedIndex = new InvertedIndex(invertedIndexPath);
-      if (existsSync(invertedIndexPath)) {
-        try {
-          this.invertedIndex.load();
-        } catch (error) {
-          this.recordReadIssue(
-            "keyword",
-            this.getKeywordReadIssueMessage(),
-            error,
-          );
-          this.invertedIndex = new InvertedIndex(invertedIndexPath);
-        }
-      } else if (this.store.count() > 0) {
-        this.recordReadIssue("keyword", this.getKeywordReadIssueMessage());
+      try {
+        this.invertedIndex = this.loadPublishedKeywordIndex(readerDbPath);
+      } catch (error) {
+        this.recordReadIssue("keyword", this.getKeywordReadIssueMessage(), error);
+        this.invertedIndex = new InvertedIndex(invertedIndexPath);
       }
 
       if (existsSync(readerDbPath)) {
@@ -4347,19 +4337,36 @@ export class Indexer {
     return null;
   }
 
+  private loadPublishedKeywordIndex(db: string): InvertedIndex {
+    return this.readPublication(db, (directory) => {
+      const file = path.join(directory, "inverted-index.json");
+      const index = new InvertedIndex(file);
+      if (existsSync(file)) index.load();
+      else if (this.store?.count()) throw new Error("Missing keyword publication.");
+      return index;
+    });
+  }
+
   private loadPublishedVectors(dimensions: number): VectorStore {
     const db = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
-    for (let attempt = 0; ; attempt++) {
-      const directory = publishedDirectory(this.indexPath, db);
+    return this.readPublication(db, (directory) => {
       const base = path.join(directory, "vectors");
       const store = new VectorStore(base, dimensions);
+      if (existsSync(base) || existsSync(`${base}.meta.json`)) store.loadStrict();
+      return store;
+    });
+  }
+
+  private readPublication<T>(db: string, load: (directory: string) => T): T {
+    for (let attempt = 0; ; attempt++) {
+      const directory = publishedDirectory(this.indexPath, db);
       try {
-        if (existsSync(base) || existsSync(`${base}.meta.json`)) store.loadStrict();
-        if (directory === publishedDirectory(this.indexPath, db)) return store;
+        const loaded = load(directory);
+        if (directory === publishedDirectory(this.indexPath, db)) return loaded;
       } catch (error) {
         if (directory === publishedDirectory(this.indexPath, db) || attempt > 0) throw error;
       }
-      if (attempt > 0) throw new Error("Vector publication changed while opening it; retry the query.");
+      if (attempt > 0) throw new Error("Publication changed while opening it; retry the query.");
     }
   }
 
@@ -4394,13 +4401,23 @@ export class Indexer {
     return true;
   }
 
-  private publishVectors(store: VectorStore | null, keyword?: InvertedIndex): void {
+  private publishVectors(store: VectorStore | null, keyword?: InvertedIndex, clearing = false): void {
     const { database } = this.requireLoadedIndexState();
     this.restoreVectorPublication();
+    const runtime = !clearing ? [] : this.config.scope === "project"
+      ? readdirSync(this.indexPath).filter(name => RUNTIME_STATE_ARTIFACT_PATTERN.test(name))
+      : [path.basename(this.fileHashCachePath), path.basename(this.failedBatchesPath)];
     publishHybrid(this.indexPath, this.requireActiveLease().owner, database, this.logger, (stage) => {
       if (keyword) this.saveInvertedIndex(keyword, stage);
       store?.saveTo(path.join(stage, "vectors"), path.join(stage, "vectors.meta.json"));
-    });
+    }, runtime);
+  }
+
+  private publishEmptyGraph(keyword: InvertedIndex): void {
+    // VectorStore.clear() also unlinks the current files before we can back them up.
+    const { modelInfo } = requireLoadedCapability(this.configuredProviderInfo, "embedding provider configuration");
+    this.store = new VectorStore(path.join(this.indexPath, "vectors"), modelInfo.dimensions);
+    this.publishVectors(this.store, keyword, true);
   }
 
   private async withMaintenanceTransaction<T>(operation: () => T | Promise<T>): Promise<T> {
@@ -4422,8 +4439,12 @@ export class Indexer {
         } catch (rollbackError) {
           this.logger.error("Maintenance rollback failed", { error: getErrorMessage(rollbackError) });
         }
-        this.resetLoadedIndexState();
-        this.restoreVectorPublication();
+        try {
+          this.resetLoadedIndexState();
+          this.restoreVectorPublication();
+        } catch (recoveryError) {
+          throw new AggregateError([error, recoveryError], "Maintenance failed; publication recovery pending", { cause: error });
+        }
       }
       throw error;
     }
@@ -7586,12 +7607,11 @@ export class Indexer {
   }
 
   private clearGlobalIndexDataUnlocked(projectRoot = this.projectRoot): void {
-    const { store, invertedIndex, database } = this.requireLoadedIndexState();
+    const { invertedIndex, database } = this.requireLoadedIndexState();
     const clearedBranchKeys = database.getAllBranches();
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") {
-      requireLoadedCapability(store, "vector store").clear();
-      this.publishVectors(requireLoadedCapability(store, "vector store"), invertedIndex);
+      this.publishEmptyGraph(invertedIndex);
     }
 
     this.fileHashCache.clear();
@@ -7697,7 +7717,7 @@ export class Indexer {
     signal?: AbortSignal,
   ): Promise<void> {
     throwIfOperationAborted(signal);
-    const { store, invertedIndex, database } = this.requireLoadedIndexState();
+    const { invertedIndex, database } = this.requireLoadedIndexState();
 
     if (this.config.scope === "global") {
       throwIfOperationAborted(signal);
@@ -7716,8 +7736,7 @@ export class Indexer {
     const clearedBranchKeys = database.getAllBranches();
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") {
-      requireLoadedCapability(store, "vector store").clear();
-      this.publishVectors(requireLoadedCapability(store, "vector store"), invertedIndex);
+      this.publishEmptyGraph(invertedIndex);
     }
 
     this.fileHashCache.clear();

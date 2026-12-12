@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createIndexer, embeddingResponse, MODEL, QUERY } from "./fixtures/hybrid-catalog-publication.js";
+import { interruptionExit } from "./fixtures/publication-interruption.js";
 
 const ATTEMPT = "attemptedPublicationSymbol";
 const CHILD = new URL("./fixtures/hybrid-catalog-publication.ts", import.meta.url).href;
@@ -85,9 +86,11 @@ describe.each(["project", "global"] as const)("hybrid catalog publication (%s)",
     });
     const evidence = JSON.stringify({ status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr });
     expect(result.error, evidence).toBeUndefined();
-    expect(result.status, evidence).toBeNull();
-    expect(result.signal, evidence).toBe("SIGKILL");
-    return JSON.parse(result.stdout);
+    expect({ status: result.status, signal: result.signal }, evidence).toEqual(interruptionExit);
+    expect(result.stderr, evidence).toBe("");
+    const receipt = JSON.parse(result.stdout);
+    expect(receipt.boundary, evidence).toBe(boundary);
+    return receipt;
   }
 
   async function seed(): Promise<void> {
@@ -126,7 +129,7 @@ describe.each(["project", "global"] as const)("hybrid catalog publication (%s)",
     expect(published.chunks).toHaveLength(1);
     expect(published.symbols).toEqual([{ branch: published.chunks[0].branch, name: QUERY }]);
     expect.soft(published.record, "compatibility record before any reopen").toEqual(committedRecord(scope));
-    expect(published.projectStrategy).toBe(scope === "project" ? "2" : null);
+    expect(published.projectStrategy).toBe(scope === "project" ? "3" : null);
     const results = await reopen();
     expect(results).toEqual(expect.arrayContaining([expect.objectContaining({ name: QUERY, content: expect.stringContaining(QUERY) })]));
     expect(inputs).toEqual([QUERY]); // The query may embed; source chunks must not.

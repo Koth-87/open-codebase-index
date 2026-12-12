@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { Database } from "../native/database.js";
 import type { Logger } from "../utils/logger.js";
@@ -29,6 +29,17 @@ function snapshot(source: string, target: string): void {
 
 export function publicationBackup(root: string): string {
   return path.join(root, "vectors-publish-backup");
+}
+
+function makeStage(backup: string, owner: IndexLockOwner): string {
+  const stage = createLeaseTemporaryPath(backup, owner);
+  // usearch uses narrow CRT file APIs. Keep staging on the same volume but
+  // avoid exceeding MAX_PATH when the actual published paths still fit.
+  if (process.platform === "win32" && path.join(stage, "vectors").length >= 260) {
+    return mkdtempSync(path.join(path.dirname(backup), ".vec-"));
+  }
+  mkdirSync(stage);
+  return stage;
 }
 
 function readManifest(backup: string): Publication {
@@ -82,8 +93,7 @@ export function recoverPublication(root: string, owner: IndexLockOwner, logger: 
   const backup = publicationBackup(root);
   if (!existsSync(backup)) return;
   const committed = publishedDirectory(root, path.join(root, "codebase.db")) === root;
-  const stage = createLeaseTemporaryPath(backup, owner);
-  mkdirSync(stage);
+  const stage = makeStage(backup, owner);
   try {
     if (!committed) {
       const { present, runtime = [] } = readManifest(backup);
@@ -114,7 +124,7 @@ export function publishHybrid(
 ): void {
   const backup = publicationBackup(root);
   if (existsSync(backup)) throw new Error("Previous hybrid publication still requires recovery.");
-  const stage = createLeaseTemporaryPath(backup, owner);
+  const stage = makeStage(backup, owner);
   const previous = path.join(stage, "previous");
   mkdirSync(previous, { recursive: true });
   try {

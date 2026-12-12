@@ -11,6 +11,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createMcpServer } from "../src/adapters/mcp/server.js";
 import { parseConfig } from "../src/config/schema.js";
+import { metadataHashes } from "../src/indexer/embedding-identity.js";
 import { FunctionWrapperFilter } from "../src/indexer/function-filter.js";
 import { indexedSymbolId, indexedSymbolIdPrefix } from "../src/indexer/indexed-symbol-id.js";
 import { native } from "../src/native/binding.js";
@@ -30,6 +31,10 @@ const config = parseConfig({
   indexing: { mode: "structural", autoIndex: false, watchFiles: false, requireProjectMarker: false },
   include: ["**/*.go"],
 });
+
+// Hybrid catalogs persist the full embedding identity; replay keys stay exact
+// source hashes, so compare the source component explicitly.
+const sourceHash = (contentHash: string): string => metadataHashes(contentHash).hash;
 
 let rawRoot: string | undefined;
 let key: IndexerCacheKey | undefined;
@@ -141,7 +146,16 @@ it("rejects links into files outside a frozen MCP fixture", () => {
   fs.mkdirSync(path.join(source, ".codebase-index"), { recursive: true });
   const outside = path.join(rawRoot, "outside.txt");
   fs.writeFileSync(outside, "outside");
-  fs.symlinkSync(outside, path.join(source, ".codebase-index", "config.json"));
+  try {
+    fs.symlinkSync(outside, path.join(source, ".codebase-index", "config.json"));
+  } catch (error) {
+    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    // A junction exercises the same lstat isolation check without elevated privileges.
+    const external = path.join(rawRoot, "external");
+    fs.mkdirSync(external);
+    fs.copyFileSync(outside, path.join(external, "outside.txt"));
+    fs.symlinkSync(external, path.join(source, ".codebase-index", "config.json"), "junction");
+  }
   const destination = path.join(rawRoot, "copy");
 
   expect(() => copyFrozenFixture(source, destination)).toThrow(/must not contain symlinks/);
@@ -607,20 +621,22 @@ it.each([
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     const indexer = getIndexerForProject(root, host);
     await indexer.index();
-    const database = new Database(path.join((await indexer.getStatus()).indexPath, "codebase.db"));
+    const { indexPath } = await indexer.getStatus();
+    const database = new Database(path.join(indexPath, "codebase.db"));
     try {
       const retained = database.getChunksByFile("recovered.ts");
       if (!sibling) {
         expect(retained.filter(({ nodeType }) => nodeType === "export_statement")
           .map(({ startLine, endLine }) => `${startLine}-${endLine}`).sort()).toEqual(windows);
         const statements = retained.filter(({ nodeType }) => nodeType === "expression_statement");
-        expect(statements.map(({ startLine, endLine, contentHash }) => [startLine, endLine, contentHash]))
+        expect(statements.map(({ startLine, endLine, contentHash }) => [startLine, endLine, sourceHash(contentHash)]))
           .toEqual([
             ...(openingInline ? [[start, start, hashContent(openingStatement)]] : []),
             ...(!openingInline || inline !== undefined ? [[statementLine, statementLine, hashContent(closingStatement)]] : []),
           ]);
         if (repeatClosing) {
-          expect(retained.find(({ startLine }) => startLine === start + 9)?.contentHash)
+          const closeWindow = retained.find(({ startLine }) => startLine === start + 9);
+          expect(closeWindow && sourceHash(closeWindow.contentHash))
             .toBe(hashContent(lines.slice(8).concat(closing).join("\n")));
         }
       }
@@ -629,14 +645,14 @@ it.each([
         const nestedSource = ["function nestedWitness() {", ...lines.slice(nested! - start, nested! - start + 3), "  }"].join("\n");
         expect(corroborator).toMatchObject({
           nodeType: "function", startLine: nested, endLine: nested! + 4,
-          contentHash: hashContent(nestedSource),
         });
+        expect(corroborator && sourceHash(corroborator.contentHash)).toBe(hashContent(nestedSource));
         expect(fs.readFileSync(path.join(root, "recovered.ts"), "utf8"))
           .toContain(nestedSource.replaceAll("\n", "\r\n"));
       }
       if (openingInline) {
         const rowKey = ({ nodeType, name, startLine, endLine, contentHash }: ChunkData) =>
-          JSON.stringify([nodeType, name, startLine, endLine, contentHash]);
+          JSON.stringify([nodeType, name, startLine, endLine, sourceHash(contentHash)]);
         const retainedKeys = retained.map(rowKey);
         expect(database.getChunksByFile("unretained-boundary.ts").map(rowKey).sort())
           .toEqual([...retainedKeys].sort());
@@ -660,6 +676,15 @@ it.each([
         .find(({ startLine, endLine }) => startLine === start + 9 && endLine === end)!;
       const sourceText = lines.slice(8).concat(closing).join("\n").replace(query, "conflicting window bytes");
       database.upsertChunk({ ...continuation, sourceText, contentHash: hashContent(sourceText) });
+      // Keep this negative control eligible for unfiltered semantic retrieval.
+      // It must fail the overlapping-source proof, not the stale-vector guard.
+      const vectors = new VectorStore(path.join(indexPath, "vectors"), 4);
+      vectors.loadStrict();
+      const metadata = vectors.getMetadata(continuation.chunkId)!;
+      vectors.add(continuation.chunkId, [1, 0, 0, 0], {
+        ...metadata, sourceText, hash: hashContent(sourceText), embeddingKey: undefined,
+      });
+      vectors.save();
       if (nested !== undefined || sameStart) {
         const row = database.getChunksByFile("conflicting-nested.ts")
           .find(({ name }) => name === "nestedWitness");
@@ -762,7 +787,7 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
         .map(({ startLine, endLine }) => `${startLine}-${endLine}`))
         .toEqual(["20-31", "29-33", "35-46", "44-48"]);
       expect(retained.filter(({ nodeType }) => nodeType === "expression_statement")
-        .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${contentHash}`).sort())
+        .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${sourceHash(contentHash)}`).sort())
         .toEqual([
           `33-33:${hashContent(longer(2))}`, `33-33:${hashContent(statement(2))}`,
           `48-48:${hashContent(statement(3))}`, `48-48:${hashContent(longer(3))}`,
@@ -772,11 +797,11 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
         .map(({ startLine, endLine, name }) => [startLine, endLine, name]))
         .toEqual([[20, 31, "replay4"], [29, 33, "replay4"]]);
       expect(permuted.filter(({ nodeType }) => nodeType === "expression_statement")
-        .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${contentHash}`).sort())
+        .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${sourceHash(contentHash)}`).sort())
         .toEqual([longer(4), longest, statement(4)].map((text) => `33-33:${hashContent(text)}`).sort());
       expect(database.getChunksByFile("ascending.ts")
         .map(({ nodeType, startLine, endLine, contentHash, name }) =>
-          `${nodeType}:${startLine}-${endLine}:${contentHash}:${name ?? ""}`).sort())
+          `${nodeType}:${startLine}-${endLine}:${sourceHash(contentHash)}:${name ?? ""}`).sort())
         .toEqual([
           "export_statement:20-31:187ba6d63e5459fd:replay5",
           "export_statement:29-33:442dd0bc028a1667:replay5",
@@ -906,7 +931,7 @@ it.each([
         expect(rows.filter(({ nodeType }) => nodeType === "export_statement")
           .map(({ startLine, endLine, name }) => [startLine, endLine, name]), file).toEqual(wrappers);
         expect(rows.filter(({ nodeType }) => nodeType === "expression_statement")
-          .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${contentHash}`).sort(), file)
+          .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${sourceHash(contentHash)}`).sort(), file)
           .toEqual(expressions.map(([line, text]) => `${line}-${line}:${hashContent(text)}`).sort());
         expect(rows, file).toHaveLength(wrappers.length + expressions.length);
         // Isolated proof: assemble each whole input from catalog bytes, with
@@ -914,10 +939,11 @@ it.each([
         // must not mistake an expensive layout for missing retained evidence.
         const texts = database.getEmbeddingTextsForFile(file);
         const bodies = new Map(rows.map(({ contentHash, sourceText }) => {
+          const hash = sourceHash(contentHash);
           const text = sourceText ?? texts?.[contentHash] ?? "";
-          const body = hashContent(text) === contentHash ? text : text.slice(text.indexOf("\n\n") + 2);
-          expect(hashContent(body), `${file}:${contentHash}`).toBe(contentHash);
-          return [contentHash, body];
+          const body = hashContent(text) === hash ? text : text.slice(text.indexOf("\n\n") + 2);
+          expect(hashContent(body), `${file}:${contentHash}`).toBe(hash);
+          return [hash, body];
         }));
         const reconstructed = leading + wrappers.filter((_, i) => i % 2 === 0)
           .map(([start], i) => {
@@ -926,7 +952,8 @@ it.each([
               && row.nodeType === "export_statement")!;
             const statements = expressions.filter(([line]) => line === tail.endLine)
               .map(([, text]) => bodies.get(hashContent(text)));
-            return `${bodies.get(head.contentHash)}\n${bodies.get(tail.contentHash)!.split("\n").slice(3).join("\n")}`
+            return `${bodies.get(sourceHash(head.contentHash))}\n`
+              + `${bodies.get(sourceHash(tail.contentHash))!.split("\n").slice(3).join("\n")}`
               + ` ${statements.join(" ")}`;
           }).join("\n\n") + "\n";
         expect(reconstructed, file).toBe(source);
@@ -939,7 +966,7 @@ it.each([
           .map(({ chunkType, startLine, endLine, content, name }) =>
             `${chunkType}:${startLine}:${endLine}:${hashContent(content)}:${name ?? ""}`).sort(), file)
           .toEqual(rows.map(({ nodeType, startLine, endLine, contentHash, name }) =>
-            `${nodeType}:${startLine}:${endLine}:${contentHash}:${name ?? ""}`).sort());
+            `${nodeType}:${startLine}:${endLine}:${sourceHash(contentHash)}:${name ?? ""}`).sort());
       }
     } finally {
       database.close();

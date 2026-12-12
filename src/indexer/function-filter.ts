@@ -161,13 +161,16 @@ export class FunctionWrapperFilter {
   }
 
   private loadProofChunks(storedPath: string, mayUseEmbedding: boolean) {
-    const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
-      chunk.nodeType !== undefined && !chunk.documentKind
-        ? [{
-            chunkId: chunk.chunkId, kind: chunk.nodeType, name: chunk.name, startLine: chunk.startLine,
-            endLine: chunk.endLine, hash: metadataHashes(chunk.contentHash).hash, source: chunk.sourceText,
-          }]
-        : []);
+    const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) => {
+      if (chunk.nodeType === undefined || chunk.documentKind) return [];
+      // The proof harness verifies exact source bytes, so its key uses the
+      // source hash. The full persisted identity still selects stored text.
+      const { hash, embeddingKey } = metadataHashes(chunk.contentHash);
+      return [{
+        chunkId: chunk.chunkId, kind: chunk.nodeType, name: chunk.name, startLine: chunk.startLine,
+        endLine: chunk.endLine, hash, embeddingKey, source: chunk.sourceText,
+      }];
+    });
     if (chunks.length === 0) return chunks;
 
     // A changed regular file cannot veto a complete indexed body. Do not
@@ -176,7 +179,8 @@ export class FunctionWrapperFilter {
       ? this.database.getEmbeddingTextsForFile(storedPath)
       : undefined;
     return texts ? chunks.map((chunk) => ({
-      ...chunk, embeddingText: chunk.source === undefined ? texts[chunk.hash] : undefined,
+      ...chunk,
+      embeddingText: chunk.source === undefined ? texts[chunk.embeddingKey ?? chunk.hash] : undefined,
     })) : chunks;
   }
 

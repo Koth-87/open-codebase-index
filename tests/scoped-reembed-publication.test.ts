@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { interruptionExit } from "./fixtures/publication-interruption.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Database, hashContent } from "../src/native/index.js";
@@ -90,7 +91,7 @@ describe("scoped forced re-embed publication", () => {
       expect(await withIndexer(project, (indexer) => indexer.index())).toMatchObject({ indexedChunks: 1, failedChunks: 0 });
     }
     const before = snapshot();
-    expect(before.neighbor).toMatchObject({ strategy: "2", pending: null });
+    expect(before.neighbor).toMatchObject({ strategy: "3", pending: null });
     const db = new Database(path.join(indexPath, "codebase.db"));
     try {
       db.setMetadata(`${sharedStrategy}.${hashContent(target).slice(0, 16)}`, "1");
@@ -126,14 +127,13 @@ describe("scoped forced re-embed publication", () => {
     `], { cwd: fileURLToPath(new URL("../", import.meta.url)), encoding: "utf8", timeout: 15_000 });
     const receipt = JSON.stringify({ status: child.status, signal: child.signal, stdout: child.stdout, stderr: child.stderr });
     expect(child.error, receipt).toBeUndefined();
-    expect(child.signal, receipt).toBe("SIGKILL");
-    expect(child.status, receipt).toBeNull();
+    expect({ status: child.status, signal: child.signal }, receipt).toEqual(interruptionExit);
     expect(child.stderr, receipt).toBe("");
     expect(JSON.parse(child.stdout), receipt).toEqual({
       point: boundary === "before-commit" ? "catalog-before-commit" : "first-parser-proof-after-commit",
       committed: boundary === "after-commit",
       inputs: [expect.stringContaining(rebuilt)],
-      strategy: "2",
+      strategy: "3",
       pending: null,
       finalized: "true",
     });
@@ -163,7 +163,7 @@ describe("scoped forced re-embed publication", () => {
     expect(durable.fallback).toBe(fallback);
     expect(durable.neighbor).toEqual(cleared.neighbor);
     expect(durable.target, receipt).toMatchObject({
-      strategy: "2", pending: null, finalized: "true", chunks: [expect.any(String)], symbols: [expect.any(String)],
+      strategy: "3", pending: null, finalized: "true", chunks: [expect.any(String)], symbols: [expect.any(String)],
     });
 
     await expectEvidence(neighbor, neighboring);
@@ -181,7 +181,7 @@ describe("scoped forced re-embed publication", () => {
     });
     expect(inputs).toEqual([expect.stringContaining(rebuilt)]);
     const recovered = snapshot();
-    expect(recovered).toMatchObject({ fallback: "1", target: { strategy: "2", pending: null, finalized: "true" } });
+    expect(recovered).toMatchObject({ fallback: "1", target: { strategy: "3", pending: null, finalized: "true" } });
     expect(recovered.neighbor).toEqual(cleared.neighbor);
     inputs.length = 0;
     await expectEvidence(neighbor, neighboring);
@@ -221,7 +221,7 @@ describe("scoped forced re-embed publication", () => {
       );
     });
     const recovered = snapshot();
-    expect(recovered).toMatchObject({ fallback: "1", target: { strategy: "2", pending: null, finalized: "true" } });
+    expect(recovered).toMatchObject({ fallback: "1", target: { strategy: "3", pending: null, finalized: "true" } });
     expect(recovered.neighbor).toEqual(cleared.neighbor);
   });
 });

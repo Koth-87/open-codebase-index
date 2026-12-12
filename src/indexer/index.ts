@@ -1716,7 +1716,10 @@ export class Indexer {
       callbackError = error;
       // Never reuse a mutated in-memory graph after a failed writer. Close
       // any outstanding transaction before resolving ambiguous commit errors.
-      if (this.initializationMode === "writer" && this.config.indexing.mode !== "structural") {
+      // A rejected tokenizer preflight has not mutated state. Closing the
+      // retained writer here would checkpoint the WAL on a refused request.
+      if (this.initializationMode === "writer" && this.config.indexing.mode !== "structural" &&
+        !(isUnsupportedKeywordIndexVersion(error) && getErrorMessage(error).includes("unsupported tokenizer version"))) {
         try {
           this.resetLoadedIndexState();
           this.restoreVectorPublication();

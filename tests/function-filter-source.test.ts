@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { UnsupportedSourceEncodingError } from "../src/documents/source-text.js";
 import { readRegularSource } from "../src/indexer/function-filter.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -30,10 +31,17 @@ describe("bounded function-filter source reads", () => {
   });
 
   it("reads a regular file exactly at the byte limit", async () => {
-    truncateSync(source, maxBytes);
+    const prefix = "export function café() {}\n";
+    const padding = Buffer.alloc(maxBytes - Buffer.byteLength(prefix), 0x20);
+    writeFileSync(source, Buffer.concat([Buffer.from(prefix, "utf8"), padding]));
     const text = await readRegularSource(source);
     expect(Buffer.byteLength(text)).toBe(maxBytes);
-    expect(text.startsWith("export function café() {}\n")).toBe(true);
+    expect(text.startsWith(prefix)).toBe(true);
+  });
+
+  it("rejects a regular file containing an unsupported NUL", async () => {
+    writeFileSync(source, Buffer.from("export function café() {}\0\n", "utf8"));
+    await expect(readRegularSource(source)).rejects.toThrow(UnsupportedSourceEncodingError);
   });
 
   it("rejects an oversized regular file", async () => {

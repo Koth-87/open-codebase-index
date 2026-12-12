@@ -1139,8 +1139,11 @@ describe("multiprocess indexing", () => {
     try {
       const statusBeforePublish = await reader.getStatus();
 
-      expect(statusBeforePublish.indexed).toBe(true);
-      expect(statusBeforePublish.warning).toMatch(/keyword.*semantic search/i);
+      // The first pair is still speculative until the SQLite commit. No
+      // semantic-only snapshot exists for this reader to fall back to.
+      expect(statusBeforePublish.indexed).toBe(false);
+      expect(statusBeforePublish.vectorCount).toBe(0);
+      expect(await reader.search("example", 3)).toEqual([]);
       expect(fs.existsSync(invertedIndexPath)).toBe(false);
       expect(embeddingServer.requestCount).toBe(requestsBeforeRead);
     } finally {

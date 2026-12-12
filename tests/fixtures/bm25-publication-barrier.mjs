@@ -14,10 +14,11 @@ if (targetPath && readyPath && releasePath) {
   fs.renameSync = (source, destination) => {
     const normalizedSource = path.resolve(String(source));
     const normalizedDestination = path.resolve(String(destination));
-    const isBm25Publication = normalizedDestination === normalizedTargetPath
-      && normalizedSource.startsWith(`${normalizedTargetPath}.tmp.`);
+    const isPublication = normalizedDestination === normalizedTargetPath
+      && (normalizedSource.startsWith(`${normalizedTargetPath}.tmp.`)
+        || path.basename(path.dirname(normalizedSource)).startsWith("vectors-publish-backup.tmp."));
 
-    if (isBm25Publication) {
+    if (isPublication) {
       const readyTemporaryPath = `${readyPath}.${process.pid}.tmp`;
       fs.writeFileSync(readyTemporaryPath, JSON.stringify({ source: normalizedSource, destination: normalizedDestination }));
       originalRenameSync(readyTemporaryPath, readyPath);

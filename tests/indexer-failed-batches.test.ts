@@ -1245,6 +1245,38 @@ describe("indexer failed batch recovery", () => {
     }
   });
 
+  it("retires the whole failed addBatch batch after a partial vector write", async () => {
+    const addBatchSpy = vi.spyOn(VectorStore.prototype, "addBatch").mockImplementation(function (
+      this: VectorStore,
+      items
+    ) {
+      const [first] = items;
+      if (first) this.add(first.id, first.vector, first.metadata);
+      throw new Error("partial vector add failure");
+    });
+    const retireBatchSpy = vi.spyOn(VectorStore.prototype, "retireBatch");
+
+    try {
+      const indexer = createIndexer();
+      const failedStats = await indexer.index();
+
+      expect(failedStats.indexedChunks).toBe(0);
+      expect(failedStats.failedChunks).toBeGreaterThan(0);
+      expect(retireBatchSpy).toHaveBeenCalled();
+
+      const retiredIds = retireBatchSpy.mock.calls.flatMap(([ids]) => ids);
+      expect(retiredIds.length).toBeGreaterThan(0);
+      expect(new Set(retiredIds).size).toBe(retiredIds.length);
+
+      const status = await indexer.getStatus();
+      expect(status.vectorCount).toBe(0);
+      expect(status.failedBatchesCount).toBe(1);
+    } finally {
+      retireBatchSpy.mockRestore();
+      addBatchSpy.mockRestore();
+    }
+  });
+
   it("does not double-count mixed request failures and storage failures during retry", async () => {
     let firstRetryRun = true;
     const addBatchSpy = vi.spyOn(VectorStore.prototype, "addBatch").mockImplementation(() => {

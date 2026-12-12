@@ -774,6 +774,54 @@ pub fn get_chunk(conn: &Connection, chunk_id: &str) -> DbResult<Option<ChunkRow>
     Ok(result)
 }
 
+/// Look up active content hashes for many chunk IDs using chunked IN queries.
+/// Duplicate IDs are collapsed and missing IDs are omitted, preserving the
+/// first-seen input order.
+pub fn get_chunk_hashes(
+    conn: &Connection,
+    chunk_ids: &[String],
+) -> DbResult<Vec<(String, String)>> {
+    if chunk_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::with_capacity(chunk_ids.len());
+    let mut unique_ids = Vec::with_capacity(chunk_ids.len());
+    for chunk_id in chunk_ids {
+        if seen.insert(chunk_id.as_str()) {
+            unique_ids.push(chunk_id.as_str());
+        }
+    }
+
+    let mut hashes = std::collections::HashMap::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(SQL_BIND_PARAM_BATCH_SIZE) {
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "SELECT chunk_id, content_hash FROM chunks WHERE chunk_id IN ({})",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&query)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(batch.iter().copied()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (chunk_id, content_hash) = row?;
+            hashes.insert(chunk_id, content_hash);
+        }
+    }
+
+    Ok(unique_ids
+        .into_iter()
+        .filter_map(|chunk_id| {
+            hashes
+                .get(chunk_id)
+                .map(|content_hash| (chunk_id.to_string(), content_hash.clone()))
+        })
+        .collect())
+}
+
 /// Get all chunks for a file
 pub fn get_chunks_by_file(conn: &Connection, file_path: &str) -> DbResult<Vec<ChunkRow>> {
     let mut stmt = prepare_chunk_query(
@@ -1906,6 +1954,50 @@ mod tests {
         assert_eq!(chunk.file_path, "src/main.rs");
         assert_eq!(chunk.start_line, 10);
         assert_eq!(chunk.node_type, Some("function".to_string()));
+    }
+
+    #[test]
+    fn test_get_chunk_hashes_deduplicates_missing_ids_and_batches() {
+        let (_temp_dir, conn) = setup_test_db();
+        let total = SQL_BIND_PARAM_BATCH_SIZE + 5;
+        for i in 0..total {
+            upsert_chunk(
+                &conn,
+                &format!("c{}", i),
+                &format!("hash{}", i),
+                "src/main.rs",
+                1,
+                2,
+                None,
+                None,
+                "rust",
+            )
+            .unwrap();
+        }
+
+        let ids = vec![
+            format!("c{}", total - 1),
+            "missing".to_string(),
+            "c0".to_string(),
+            format!("c{}", total - 1),
+            "c1".to_string(),
+        ];
+        assert_eq!(
+            get_chunk_hashes(&conn, &ids).unwrap(),
+            vec![
+                (format!("c{}", total - 1), format!("hash{}", total - 1)),
+                ("c0".to_string(), "hash0".to_string()),
+                ("c1".to_string(), "hash1".to_string()),
+            ]
+        );
+
+        let all_ids: Vec<String> = (0..total).map(|i| format!("c{}", i)).collect();
+        let all_hashes = get_chunk_hashes(&conn, &all_ids).unwrap();
+        assert_eq!(all_hashes.len(), total);
+        assert_eq!(all_hashes.first().unwrap().0, "c0");
+        assert_eq!(all_hashes.last().unwrap().0, format!("c{}", total - 1));
+
+        assert!(get_chunk_hashes(&conn, &[]).unwrap().is_empty());
     }
 
     #[test]

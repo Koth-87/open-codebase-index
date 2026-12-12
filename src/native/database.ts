@@ -212,6 +212,13 @@ export class Database {
     return this.inner.getChunk(chunkId) ?? null;
   }
 
+  getChunkHashes(chunkIds: string[]): Map<string, string> {
+    this.throwIfClosed();
+    if (chunkIds.length === 0) return new Map();
+    const rows = this.inner.getChunkHashes(chunkIds) as Array<{ chunkId: string; contentHash: string }>;
+    return new Map(rows.map(({ chunkId, contentHash }) => [chunkId, contentHash]));
+  }
+
   getChunksByFile(filePath: string): ChunkData[] {
     this.throwIfClosed();
     return this.inner.getChunksByFile(filePath);

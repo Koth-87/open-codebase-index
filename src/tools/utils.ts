@@ -119,6 +119,10 @@ export function formatStatus(status: StatusResult | IndexStatusResult): string {
   const countLine = status.mode === "structural"
     ? `Stored chunks (structural, all branches): ${(status.indexedChunkCount ?? 0).toLocaleString()}`
     : `${status.branchReadiness ? "Indexed chunks (all branches)" : "Indexed chunks"}: ${status.vectorCount.toLocaleString()}`;
+  const retiredVectorCount = status.retiredVectorCount ?? 0;
+  const tombstoneLine = status.mode !== "structural" && retiredVectorCount > 0
+    ? `Retired vectors (excluded from search): ${retiredVectorCount.toLocaleString()} (${((status.tombstoneRatio ?? 0) * 100).toFixed(1)}% of stored vectors)`
+    : null;
   const branchLines = status.branchReadiness ? [
     `Current branch: ${status.currentBranch}`,
     ...(status.checkoutBranch && status.checkoutBranch !== status.currentBranch
@@ -157,6 +161,7 @@ export function formatStatus(status: StatusResult | IndexStatusResult): string {
     ...freshnessLines,
     ...("mode" in status && status.mode ? [`Indexing mode: ${status.mode}`] : []),
     countLine,
+    ...(tombstoneLine ? [tombstoneLine] : []),
     `Provider: ${status.provider}`,
     `Model: ${status.model}`,
     `Location: ${status.indexPath}`,
@@ -294,7 +299,9 @@ export function formatHealthCheck(result: HealthCheckResult): string {
     return result.warning ?? "Detected a corrupted local index and reset it. Run index_codebase to rebuild search data.";
   }
 
-  if (result.removed === 0 && result.gcOrphanEmbeddings === 0 && result.gcOrphanChunks === 0 && result.gcOrphanSymbols === 0 && result.gcOrphanCallEdges === 0) {
+  const retiredVectorCount = result.retiredVectorCount ?? 0;
+  const tombstoneRatio = result.tombstoneRatio ?? 0;
+  if (result.removed === 0 && result.gcOrphanEmbeddings === 0 && result.gcOrphanChunks === 0 && result.gcOrphanSymbols === 0 && result.gcOrphanCallEdges === 0 && retiredVectorCount === 0) {
     return "Index is healthy. No stale entries found.";
   }
 
@@ -302,6 +309,10 @@ export function formatHealthCheck(result: HealthCheckResult): string {
   
   if (result.removed > 0) {
     lines.push(`Removed stale entries: ${result.removed}`);
+  }
+
+  if (retiredVectorCount > 0) {
+    lines.push(`Retired vectors (excluded from search): ${retiredVectorCount.toLocaleString()} (${(tombstoneRatio * 100).toFixed(1)}% of stored vectors)`);
   }
   
   if (result.gcOrphanEmbeddings > 0) {

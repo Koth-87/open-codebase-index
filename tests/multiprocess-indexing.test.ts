@@ -1078,6 +1078,43 @@ describe("multiprocess indexing", () => {
     assertIndexIntegrity();
   });
 
+  it("keeps the old vector pair readable while a writer swaps its replacement", async () => {
+    await seedIndex();
+    const indexPath = path.join(projectRoot, ".opencode", "index");
+    const vectorPath = path.join(indexPath, "vectors");
+    const readyPath = path.join(tempDir, "vectors-publication-ready");
+    const releasePath = path.join(tempDir, "vectors-publication-release");
+    const warm = createLocalIndexer();
+    const before = await warm.getStatus();
+    fs.writeFileSync(sourcePath, "export function replacement() { return 'replacement vector'; }\n");
+    const worker = await createWorker({
+      targetPath: fs.realpathSync(`${vectorPath}.meta.json`), readyPath, releasePath,
+    });
+    worker.send({ type: "run", operation: "index" });
+    const cold = createLocalIndexer();
+    try {
+      await waitForFile(readyPath);
+      const previous = new VectorStore(path.join(indexPath, "vectors-publish-backup", "vectors"), 8);
+      previous.loadStrict();
+      expect(previous.count()).toBe(before.vectorCount);
+      for (const reader of [warm, cold]) {
+        const status = await reader.getStatus();
+        expect(status.indexed).toBe(true);
+        expect(status.vectorCount).toBe(before.vectorCount);
+      }
+    } finally {
+      fs.writeFileSync(releasePath, "release");
+    }
+    const result = await worker.waitFor((message) => message.type === "result");
+    expect(result.ok).toBe(true);
+    await worker.waitForExit();
+    const current = new VectorStore(vectorPath, 8);
+    current.loadStrict();
+    expect(current.getAllMetadata().map(({ metadata }) => metadata.name)).toEqual(["replacement"]);
+    expect(fs.existsSync(path.join(indexPath, "vectors-publish-backup"))).toBe(false);
+    assertIndexIntegrity();
+  });
+
   it("refreshes a first-publication BM25 reader after the atomic rename", async () => {
     const indexPath = path.join(projectRoot, ".opencode", "index");
     const invertedIndexPath = path.join(indexPath, "inverted-index.json");
@@ -1490,7 +1527,7 @@ describe("multiprocess indexing", () => {
     mcpClients = mcpClients.filter((client) => client !== recovery.client);
   });
 
-  it("elects one Codex background worker, blocks a stale snapshot, and promotes a follower", async () => {
+  it("elects one Codex background worker, serves a stale snapshot, and promotes a follower", async () => {
     const configPath = path.join(tempDir, "codex-background-worker.json");
     const parsedConfig = writeBackgroundMcpConfig(configPath, { autoIndexWaitMs: 0 });
     const seededIndexer = new Indexer(projectRoot, parsedConfig, "codex");
@@ -1544,20 +1581,11 @@ describe("multiprocess indexing", () => {
     expect(embeddingServer.maxActive).toBe(1);
 
     const searchResult = await follower.client.callTool({
-      name: "codebase_search",
+      name: "implementation_lookup",
       arguments: { query: "beta" },
     });
-    const searchText = (searchResult.content as Array<{ text?: string }>).map(({ text }) => text ?? "").join("\n");
-    expect(searchResult.isError).toBe(true);
-    expect(searchText).toContain("INDEX_UNAVAILABLE");
-    expect(searchResult.structuredContent).toMatchObject({
-      error: {
-        code: "INDEX_UNAVAILABLE",
-        operation: "codebase_search",
-        retryable: true,
-      },
-    });
-    expect(searchText).not.toContain("INDEX_BUSY");
+    expect(searchResult.isError).not.toBe(true);
+    expect(searchResult.structuredContent).toMatchObject({ results: expect.arrayContaining([expect.objectContaining({ name: "beta" })]) });
     expect(embeddingServer.inputs.filter((input) => input.includes("stale"))).toHaveLength(1);
 
     fs.writeFileSync(releasePath, "release");
@@ -1938,22 +1966,13 @@ describe("multiprocess indexing", () => {
     embeddingServer.block();
     fs.writeFileSync(sourcePath, "export function alpha() { return 'follower-refresh'; }\nexport function gamma() { return alpha(); }\n");
     const pendingSearch = follower.client.callTool({
-      name: "codebase_search",
+      name: "implementation_lookup",
       arguments: { query: "beta" },
     });
     await embeddingServer.waitForRequestCount(1, 12_000);
     const search = await pendingSearch;
-    const searchText = (search.content as Array<{ text?: string }>).map(({ text }) => text ?? "").join("\n");
-    expect(search.isError).toBe(true);
-    expect(searchText).toContain("INDEX_UNAVAILABLE");
-    expect(search.structuredContent).toMatchObject({
-      error: {
-        code: "INDEX_UNAVAILABLE",
-        operation: "codebase_search",
-        retryable: true,
-      },
-    });
-    expect(searchText).not.toContain("INDEX_BUSY");
+    expect(search.isError).not.toBe(true);
+    expect(search.structuredContent).toMatchObject({ results: expect.arrayContaining([expect.objectContaining({ name: "beta" })]) });
     embeddingServer.release();
     await waitForCondition(
       () => embeddingServer.inputs.some((input) => input.includes("follower-refresh")),

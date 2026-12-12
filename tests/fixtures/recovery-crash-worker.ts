@@ -40,15 +40,15 @@ globalThis.fetch = async (_url, init) => {
 // that is, after artifacts were saved and before the catalog commit.
 const afterVectorSave = process.env.TEST_CRASH_AFTER_VECTOR_SAVE === "1";
 let vectorsSaved = false;
-const originalSave = VectorStore.prototype.save;
-VectorStore.prototype.save = function trackSave(this: VectorStore): void {
+const originalSave = VectorStore.prototype.saveTo;
+VectorStore.prototype.saveTo = function trackSave(this: VectorStore, indexPath: string, metadataPath: string): void {
   if (process.env.TEST_CRASH_ON_VECTOR_SAVE === "1") {
     writeSync(1, "crashing-on-vector-save\n");
     process.kill(process.pid, "SIGKILL");
     const until = Date.now() + 10_000;
     while (Date.now() < until) { /* wait for the kill */ }
   }
-  originalSave.call(this);
+  originalSave.call(this, indexPath, metadataPath);
   vectorsSaved = true;
 };
 const originalSet = Database.prototype.setMetadata;

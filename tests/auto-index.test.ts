@@ -184,26 +184,67 @@ describe("auto-index coordinator", () => {
     expect(indexer.index).toHaveBeenCalledOnce();
   });
 
-  it("refreshes a readable stale Pi index before reporting it ready", async () => {
+  it.each(["files-changed", "metadata-changed"] as const)(
+    "serves a readable %s snapshot immediately and refreshes it in the background",
+    async (reason) => {
+      const indexer = new MockIndexer();
+      const refresh = deferred<IndexStats>();
+      indexer.readable = true;
+      indexer.freshness = { readable: true, current: false, reason };
+      indexer.index.mockImplementation(async () => refresh.promise);
+      configureAutoIndex(projectRoot, "pi", config({ autoIndexWaitMs: 0 }), () => indexer);
+
+      await expect(waitForAutoIndexForRetrieval(projectRoot, "pi")).resolves.toEqual({ ready: true });
+      await vi.waitFor(() => expect(indexer.index).toHaveBeenCalledOnce());
+
+      refresh.resolve(stats());
+      await vi.waitFor(() => expect(getAutoIndexStatus(projectRoot, "pi").state).toBe("ready"));
+    },
+  );
+
+  it("does not serve an unreadable files-changed snapshot", async () => {
     const indexer = new MockIndexer();
-    indexer.readable = true;
-    indexer.freshness = { readable: true, current: false, reason: "files-changed" };
-    configureAutoIndex(projectRoot, "pi", config(), () => indexer);
+    const refresh = deferred<IndexStats>();
+    indexer.readable = false;
+    indexer.freshness = { readable: false, current: false, reason: "files-changed" };
+    indexer.index.mockImplementation(async () => {
+      const result = await refresh.promise;
+      indexer.readable = true;
+      indexer.freshness = { readable: true, current: true, reason: "current" };
+      return result;
+    });
+    configureAutoIndex(projectRoot, "pi", config({ autoIndexWaitMs: 0 }), () => indexer);
 
-    const result = await waitForAutoIndexForRetrieval(projectRoot, "pi");
+    await expect(waitForAutoIndexForRetrieval(projectRoot, "pi")).resolves.toMatchObject({
+      ready: false,
+    });
+    expect(indexer.index).toHaveBeenCalledOnce();
 
-    expect(result).toEqual({ ready: true });
-    await vi.waitFor(() => expect(indexer.index).toHaveBeenCalledOnce());
+    refresh.resolve(stats());
+    await vi.waitFor(() => expect(getAutoIndexStatus(projectRoot, "pi").state).toBe("ready"));
   });
 
-  it("refreshes a readable branch-changed index before reporting it ready", async () => {
+  it("does not serve a readable branch-changed snapshot until the refresh publishes", async () => {
     const indexer = new MockIndexer();
+    const refresh = deferred<IndexStats>();
     indexer.readable = true;
     indexer.freshness = { readable: true, current: false, reason: "branch-changed" };
-    configureAutoIndex(projectRoot, "pi", config(), () => indexer);
+    indexer.index.mockImplementation(async () => {
+      const result = await refresh.promise;
+      indexer.freshness = { readable: true, current: true, reason: "current" };
+      return result;
+    });
+    configureAutoIndex(projectRoot, "pi", config({ autoIndexWaitMs: 0 }), () => indexer);
 
+    await expect(waitForAutoIndexForRetrieval(projectRoot, "pi")).resolves.toMatchObject({
+      ready: false,
+      text: expect.stringMatching(/Automatic indexing is indexing/i),
+    });
+    expect(indexer.index).toHaveBeenCalledOnce();
+
+    refresh.resolve(stats());
+    await vi.waitFor(() => expect(getAutoIndexStatus(projectRoot, "pi").state).toBe("ready"));
     await expect(waitForAutoIndexForRetrieval(projectRoot, "pi")).resolves.toEqual({ ready: true });
-    await vi.waitFor(() => expect(indexer.index).toHaveBeenCalledOnce());
   });
 
   it("cancels a retrieval freshness check through the caller control", async () => {
@@ -248,7 +289,7 @@ describe("auto-index coordinator", () => {
     expect(indexer.index).not.toHaveBeenCalled();
   });
 
-  it("does not serve a stale snapshot while its refresh is in flight", async () => {
+  it("dedups one background refresh behind concurrent stale retrievals", async () => {
     const indexer = new MockIndexer();
     const refresh = deferred<IndexStats>();
     indexer.readable = true;
@@ -256,16 +297,18 @@ describe("auto-index coordinator", () => {
     indexer.index.mockImplementation(async () => refresh.promise);
     configureAutoIndex(projectRoot, "pi", config({ autoIndexWaitMs: 0 }), () => indexer);
 
-    const result = await waitForAutoIndexForRetrieval(projectRoot, "pi");
+    const [first, second] = await Promise.all([
+      waitForAutoIndexForRetrieval(projectRoot, "pi"),
+      waitForAutoIndexForRetrieval(projectRoot, "pi"),
+    ]);
 
-    expect(result).toMatchObject({
-      ready: false,
-      text: expect.stringMatching(/Automatic indexing is indexing/i),
-    });
-    expect(indexer.index).toHaveBeenCalledOnce();
+    expect(first).toEqual({ ready: true });
+    expect(second).toEqual({ ready: true });
+    await vi.waitFor(() => expect(indexer.index).toHaveBeenCalledOnce());
 
     refresh.resolve(stats());
     await vi.waitFor(() => expect(getAutoIndexStatus(projectRoot, "pi").state).toBe("ready"));
+    expect(indexer.index).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -380,6 +423,67 @@ describe("auto-index coordinator", () => {
     if (verbose) expect(options).toHaveProperty("diagnostics", true);
     else expect(options).not.toHaveProperty("diagnostics");
     expect(indexer.getIndexFreshness.mock.lastCall?.[0]).not.toHaveProperty("diagnostics");
+  });
+
+  it.each(["startup", "retrieval"] as const)(
+    "does not request tombstone compaction for %s indexing",
+    async (source) => {
+      const indexer = new MockIndexer();
+      configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
+
+      await startAutoIndex(projectRoot, "jcode", source);
+      expect(indexer.index).toHaveBeenCalledOnce();
+      expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: false });
+    },
+  );
+
+  it("does not request tombstone compaction for watcher indexing", async () => {
+    const indexer = new MockIndexer();
+    configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
+
+    await requestBackgroundIndex(projectRoot, "jcode");
+    expect(indexer.index).toHaveBeenCalledOnce();
+    expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: false });
+  });
+
+  it("requests tombstone compaction for manual indexing only", async () => {
+    const indexer = new MockIndexer();
+    configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
+
+    await runCoordinatedIndex(projectRoot, "jcode", true);
+    expect(indexer.forceIndex).toHaveBeenCalledOnce();
+    expect(indexer.forceIndex.mock.lastCall?.[1]).toMatchObject({ compactTombstones: true });
+  });
+
+  it("does not skip a fresh manual index when tombstone compaction is due", async () => {
+    const indexer = new MockIndexer();
+    indexer.readable = true;
+    indexer.freshness = { readable: true, current: true, reason: "current" };
+    indexer.getStatus.mockResolvedValue({
+      ...status(true),
+      retiredVectorCount: 255,
+      tombstoneRatio: 0.9,
+    });
+    configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
+
+    await expect(runCoordinatedIndex(projectRoot, "jcode", false))
+      .resolves.toMatchObject({ outcome: "ready", skipped: true });
+    expect(indexer.index).not.toHaveBeenCalled();
+
+    indexer.getStatus.mockResolvedValue({
+      ...status(true),
+      retiredVectorCount: 256,
+      tombstoneRatio: 0.25,
+    });
+
+    await expect(startAutoIndex(projectRoot, "jcode"))
+      .resolves.toMatchObject({ outcome: "ready", skipped: true });
+    expect(indexer.index).not.toHaveBeenCalled();
+
+    await expect(runCoordinatedIndex(projectRoot, "jcode", false))
+      .resolves.toMatchObject({ outcome: "ready" });
+    expect(indexer.index).toHaveBeenCalledOnce();
+    expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: true });
   });
 
   it("forwards phase updates to an attached coordinated caller", async () => {

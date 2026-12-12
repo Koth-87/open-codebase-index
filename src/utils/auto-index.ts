@@ -1,6 +1,15 @@
 import type { ParsedCodebaseIndexConfig } from "../config/schema.js";
 import type { HostMode } from "../config/host.js";
-import type { Indexer, IndexProgress, IndexStats } from "../indexer/index.js";
+import {
+  TOMBSTONE_COMPACTION_MIN_RATIO,
+  TOMBSTONE_COMPACTION_MIN_RETIRED,
+} from "../indexer/index.js";
+import type {
+  Indexer,
+  IndexFreshnessReason,
+  IndexProgress,
+  IndexStats,
+} from "../indexer/index.js";
 import type { OperationControl, ProviderRequestError } from "./operation-control.js";
 import type { BackgroundIndexingPolicy } from "./power-source.js";
 import { existsSync, realpathSync } from "fs";
@@ -628,6 +637,23 @@ class AutoIndexCoordinator {
     return job;
   }
 
+  private async manualIndexNeedsTombstoneCompaction(
+    indexer: Pick<Indexer, "getStatus">,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    try {
+      const status = await indexer.getStatus();
+      this.throwIfCancelled(signal);
+      const retiredVectorCount = status.retiredVectorCount ?? 0;
+      const tombstoneRatio = status.tombstoneRatio ?? 0;
+      return retiredVectorCount >= TOMBSTONE_COMPACTION_MIN_RETIRED &&
+        tombstoneRatio >= TOMBSTONE_COMPACTION_MIN_RATIO;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return false;
+    }
+  }
+
   private async run(request: IndexRequest): Promise<CoordinatedIndexResult> {
     const controller = new AbortController();
     this.abortController = controller;
@@ -677,7 +703,10 @@ class AutoIndexCoordinator {
               heartbeat: heartbeatOperation,
             });
             this.throwIfCancelled(controller.signal);
-            if (freshness.readable && freshness.current) {
+            const needsManualCompaction = freshness.readable && freshness.current &&
+              request.source === "manual" &&
+              await this.manualIndexNeedsTombstoneCompaction(indexer, controller.signal);
+            if (freshness.readable && freshness.current && !needsManualCompaction) {
               this.setState("ready", {
                 completedAt: now(),
                 progress: undefined,
@@ -714,6 +743,7 @@ class AutoIndexCoordinator {
           setPhase: setOperationPhase,
           heartbeat: heartbeatOperation,
           onProviderError: reportProviderError,
+          compactTombstones: request.source === "manual",
           ...(this.diagnosticConsumers.size && [...this.diagnosticConsumers].some(id => this.activeManualConsumerIds.has(id))
             ? { diagnostics: true } : {}),
         });
@@ -1149,6 +1179,11 @@ async function waitForAutoIndexForRetrievalFromCoordinator(
   try {
     const readiness = await getSearchReadiness(coordinator, control);
     if (readiness.searchable) {
+      // Serve the published same-catalog snapshot immediately and let the
+      // coordinator dedup the catch-up refresh in the background.
+      if (readiness.reason !== undefined && SEARCHABLE_STALE_REASONS.has(readiness.reason)) {
+        queueRetrievalRefresh(projectRoot, host, coordinator);
+      }
       return { ready: true };
     }
     if (readiness.blocked) return unavailableSnapshotResult(readiness.reason);
@@ -1239,9 +1274,18 @@ export async function resetAutoIndexCoordinatorsForTests(): Promise<void> {
 
 interface SearchReadiness {
   blocked: boolean;
-  reason?: string;
+  reason?: IndexFreshnessReason;
   searchable: boolean;
 }
+
+// Readable snapshots whose only divergence is published source or metadata
+// content stay searchable while a background refresh catches them up. Branch,
+// missing, unreadable, incompatible, failed-batch, and migration states remain
+// fail-closed because they either are not the same catalog or are not readable.
+const SEARCHABLE_STALE_REASONS: ReadonlySet<IndexFreshnessReason> = new Set([
+  "files-changed",
+  "metadata-changed",
+]);
 
 async function getSearchReadiness(
   coordinator: AutoIndexCoordinator,
@@ -1259,6 +1303,7 @@ async function getSearchReadiness(
     const searchable = freshness.readable && (
       (freshness.current && freshness.reason === "current")
       || freshness.reason === "keyword-index-unreadable"
+      || SEARCHABLE_STALE_REASONS.has(freshness.reason)
     );
     return {
       blocked: freshness.reason === "unreadable"
@@ -1301,6 +1346,15 @@ function startRetrievalRefresh(
       : null;
   }
   return coordinator.start("retrieval") ?? coordinator.currentJob();
+}
+
+function queueRetrievalRefresh(
+  projectRoot: string,
+  host: HostMode,
+  coordinator: AutoIndexCoordinator,
+): void {
+  const job = startRetrievalRefresh(projectRoot, host, coordinator);
+  if (job) void job.catch(() => undefined);
 }
 
 async function waitForPublishedSnapshot(

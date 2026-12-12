@@ -64,12 +64,32 @@ export class VectorStore {
     return this.inner.remove(id);
   }
 
+  retireBatch(ids: string[]): number {
+    return this.inner.retireBatch(ids);
+  }
+
+  retiredCount(): number {
+    return this.inner.retiredCount();
+  }
+
+  retiredRatio(): number {
+    return this.inner.retiredRatio();
+  }
+
+  compact(): number {
+    return this.inner.compact();
+  }
+
   save(): void {
     this.inner.save();
   }
 
   saveEnrolled(vectorWritten: () => void): void {
     this.inner.saveEnrolled(vectorWritten);
+  }
+
+  saveTo(indexPath: string, metadataPath: string): void {
+    this.inner.saveTo(indexPath, metadataPath);
   }
 
   load(): void {

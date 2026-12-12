@@ -739,6 +739,7 @@ export async function runIndexCodebase(
         setPhase: control?.setPhase,
         heartbeat: control?.heartbeat,
         onProviderError,
+        compactTombstones: true,
         ...(args.verbose ? { diagnostics: true } : {}),
       };
       const stats = args.force

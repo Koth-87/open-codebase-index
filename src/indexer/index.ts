@@ -1,5 +1,5 @@
 import type { Stats } from "fs";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, linkSync, copyFileSync, promises as fsPromises } from "fs";
 import * as path from "path";
 import { performance } from "perf_hooks";
 import { execFile } from "child_process";
@@ -48,6 +48,7 @@ import type { SharedPrImpactArgs } from "../tools/contracts.js";
 import type { PrImpactResult } from "./pr-impact-types.js";
 import { UnsupportedIndexOperationError } from "./errors.js";
 export { UnsupportedIndexOperationError } from "./errors.js";
+import { retryTransientFilesystemOperation } from "./transient-filesystem-retry.js";
 import { getChunkGitBlame, type GitBlameMetadata } from "./git-blame.js";
 import { analyzeQueryIntent, extractFilePathHint, isExplicitIdentifierLookup, stripFilePathHint } from "./intent-aware-ranking.js";
 import {
@@ -540,7 +541,15 @@ export interface IndexOperationOptions {
   setPhase?: (phase: string) => void | Promise<void>;
   heartbeat?: () => void | Promise<void>;
   onProviderError?: (error: ProviderRequestError) => void;
+  /**
+   * Internal: set only by the explicit manual index path. Automatic startup,
+   * retrieval, watcher, retry, and GC paths must leave this unset.
+   */
+  compactTombstones?: boolean;
 }
+
+export const TOMBSTONE_COMPACTION_MIN_RETIRED = 256;
+export const TOMBSTONE_COMPACTION_MIN_RATIO = 0.25;
 
 export interface KeywordFileCandidateResult {
   filePaths: string[];
@@ -556,6 +565,8 @@ export interface HealthCheckResult {
   gcOrphanChunks: number;
   gcOrphanSymbols: number;
   gcOrphanCallEdges: number;
+  retiredVectorCount?: number;
+  tombstoneRatio?: number;
   warning?: string;
   resetCorruptedIndex?: boolean;
 }
@@ -564,6 +575,10 @@ export interface StatusResult {
   indexed: boolean;
   mode?: "hybrid" | "structural";
   vectorCount: number;
+  /** Retired vectors excluded from search; hybrid mode only. */
+  retiredVectorCount?: number;
+  /** retired / (active + retired), 0..1; hybrid mode only. */
+  tombstoneRatio?: number;
   indexedChunkCount?: number;
   branchReadiness?: BranchReadiness;
   /** Pending branch storage migration, not file freshness; absent when the database is unreadable. */
@@ -1663,6 +1678,9 @@ export class Indexer {
 
   private refreshLoadedIndexState(): void {
     if (!this.store || !this.invertedIndex || !this.configuredProviderInfo) return;
+    this.restoreVectorPublication();
+    const vectorPath = path.join(this.indexPath, "vectors");
+    this.store = new VectorStore(vectorPath, this.configuredProviderInfo.modelInfo.dimensions);
     this.store.load();
     this.invertedIndex.load();
     this.fileHashCache.clear();
@@ -1955,7 +1973,7 @@ export class Indexer {
     const referencedChunkIds = new Set(database.getReferencedChunkIds(removedChunkCandidates));
     const removableChunkIds = removedChunkCandidates.filter((chunkId) => !referencedChunkIds.has(chunkId));
     if (removableChunkIds.length > 0) {
-      if (store) this.rebuildVectorStoreExcludingChunkIds(store, database, removableChunkIds);
+      store?.retireBatch(removableChunkIds);
       for (const chunkId of removableChunkIds) {
         invertedIndex.removeChunk(chunkId);
       }
@@ -2473,7 +2491,7 @@ export class Indexer {
     const removableChunkIds = removedChunkIdList.filter((chunkId) => !sharedChunkIds.has(chunkId));
 
     if (removableChunkIds.length > 0) {
-      this.rebuildVectorStoreExcludingChunkIds(store, database, removableChunkIds);
+      store.retireBatch(removableChunkIds);
       for (const chunkId of removableChunkIds) {
         invertedIndex.removeChunk(chunkId);
       }
@@ -2512,7 +2530,7 @@ export class Indexer {
     // run re-embeds and repopulates BM25 instead of skipping addChunk for
     // chunks whose vectors are already durable.
     this.saveInvertedIndex(invertedIndex);
-    store.save();
+    this.publishVectors(store);
 
     return {
       removedChunkIds: removedChunkIdList,
@@ -2765,7 +2783,7 @@ export class Indexer {
     // run re-embeds and repopulates BM25 instead of skipping addChunk for
     // chunks whose vectors are already durable.
     this.saveInvertedIndex(invertedIndex);
-    store.save();
+    this.publishVectors(store);
     if (
       failedProcessing.state.recordsWritten > 0
       || failedProcessing.latestById.size > 0
@@ -3324,8 +3342,8 @@ export class Indexer {
       } catch (error) {
         const failureMessage = getErrorMessage(error);
         const failureTimestamp = new Date().toISOString();
+        options.store.retireBatch(orderedSucceededChunks.map((chunk) => chunk.id));
         for (const chunk of orderedSucceededChunks) {
-          options.store.remove(chunk.id);
           options.invertedIndex.removeChunk(chunk.id);
           result.failedChunkIds.add(chunk.id);
           result.failedChunks += 1;
@@ -3771,7 +3789,7 @@ export class Indexer {
     const storePath = path.join(this.indexPath, "vectors");
     const databasePath = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
     return {
-      vectors: `${this.getReaderFileFingerprint(storePath)}|${this.getReaderFileFingerprint(`${storePath}.meta.json`)}`,
+      vectors: `${this.getReaderFileFingerprint(storePath)}|${this.getReaderFileFingerprint(`${storePath}.meta.json`)}|${this.getReaderFileFingerprint(this.vectorPublicationBackupPath(), true)}`,
       keyword: this.getReaderFileFingerprint(path.join(this.indexPath, "inverted-index.json")),
       structuralGeneration: this.getReaderFileFingerprint(this.getStructuralGenerationPath()),
       database: `${this.getReaderFileFingerprint(databasePath)}|${this.getReaderFileFingerprint(`${databasePath}-wal`)}`,
@@ -3823,8 +3841,6 @@ export class Indexer {
       this.readerArtifactRetryAfter.set(component, Date.now() + READER_ARTIFACT_RETRY_INTERVAL_MS);
     };
 
-    const storePath = path.join(this.indexPath, "vectors");
-    const vectorMetadataPath = `${storePath}.meta.json`;
     const invertedIndexPath = path.join(this.indexPath, "inverted-index.json");
     const dbPath = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
 
@@ -3834,20 +3850,12 @@ export class Indexer {
       retryDue("vectors")
       )
     ) {
-      const vectorStoreExists = existsSync(storePath);
-      const vectorMetadataExists = existsSync(vectorMetadataPath);
-      if (vectorStoreExists && vectorMetadataExists) {
-        try {
-          const store = new VectorStore(storePath, configuredProviderInfo!.modelInfo.dimensions);
-          store.loadStrict();
-          this.store = store;
-          issues.delete("vectors");
-          this.readerArtifactRetryAfter.delete("vectors");
-        } catch (error) {
-          setIssue("vectors", this.getVectorReadIssueMessage(), error);
-        }
-      } else if (vectorStoreExists !== vectorMetadataExists || issues.has("vectors")) {
-        setIssue("vectors", this.getVectorReadIssueMessage());
+      try {
+        this.store = this.loadPublishedVectors(configuredProviderInfo!.modelInfo.dimensions);
+        issues.delete("vectors");
+        this.readerArtifactRetryAfter.delete("vectors");
+      } catch (error) {
+        setIssue("vectors", this.getVectorReadIssueMessage(), error);
       }
     }
 
@@ -4048,6 +4056,7 @@ export class Indexer {
         }
       }
 
+      this.restoreVectorPublication();
       this.store = new VectorStore(storePath, dimensions);
       if (existsSync(storePath) || existsSync(vectorMetadataPath)) {
         this.store.load();
@@ -4075,19 +4084,11 @@ export class Indexer {
         dbIsNew = true;
       }
     } else {
-      this.store = new VectorStore(storePath, dimensions);
-      const vectorStoreExists = existsSync(storePath);
-      const vectorMetadataExists = existsSync(vectorMetadataPath);
-      const vectorReadFailureMessage = this.getVectorReadIssueMessage();
-      if (vectorStoreExists !== vectorMetadataExists) {
-        this.recordReadIssue("vectors", vectorReadFailureMessage);
-      } else if (vectorStoreExists) {
-        try {
-          this.store.loadStrict();
-        } catch (error) {
-          this.recordReadIssue("vectors", vectorReadFailureMessage, error);
-          this.store = new VectorStore(storePath, dimensions);
-        }
+      try {
+        this.store = this.loadPublishedVectors(dimensions);
+      } catch (error) {
+        this.recordReadIssue("vectors", this.getVectorReadIssueMessage(), error);
+        this.store = new VectorStore(storePath, dimensions);
       }
 
       this.invertedIndex = new InvertedIndex(invertedIndexPath);
@@ -4338,109 +4339,118 @@ export class Indexer {
     return null;
   }
 
-  private rebuildVectorStoreExcludingChunkIds(
-    store: VectorStore,
-    database: Database,
-    excludedChunkIds: Iterable<string>
-  ): void {
-    const excludedSet = new Set(excludedChunkIds);
-    if (excludedSet.size === 0) {
-      return;
-    }
+  private vectorPublicationBackupPath(): string {
+    return path.join(this.indexPath, "vectors-publish-backup");
+  }
 
-    const retainedEntries = store
-      .getAllMetadata()
-      .filter(({ key }) => !excludedSet.has(key));
-
-    const storeBasePath = path.join(this.indexPath, "vectors");
-    const storeIndexPath = storeBasePath;
-    const storeMetadataPath = `${storeBasePath}.meta.json`;
-    const lease = this.requireActiveLease();
-    const backupIndexPath = createLeaseTemporaryPath(storeIndexPath, lease.owner, "bak");
-    const backupMetadataPath = createLeaseTemporaryPath(storeMetadataPath, lease.owner, "bak");
-
-    let backedUpIndex = false;
-    let backedUpMetadata = false;
-    let rebuiltCount = 0;
-    let skippedCount = 0;
-
-    if (existsSync(backupIndexPath)) {
-      unlinkSync(backupIndexPath);
-    }
-    if (existsSync(backupMetadataPath)) {
-      unlinkSync(backupMetadataPath);
-    }
-
-    try {
-      if (existsSync(storeIndexPath)) {
-        renameSync(storeIndexPath, backupIndexPath);
-        backedUpIndex = true;
-      }
-      if (existsSync(storeMetadataPath)) {
-        renameSync(storeMetadataPath, backupMetadataPath);
-        backedUpMetadata = true;
-      }
-
-      store.clear();
-
-      for (const { key, metadata } of retainedEntries) {
-        const chunk = database.getChunk(key);
-        if (!chunk) {
-          skippedCount += 1;
-          continue;
-        }
-
-        const embeddingBuffer = database.getEmbedding(chunk.contentHash);
-        if (!embeddingBuffer) {
-          skippedCount += 1;
-          continue;
-        }
-
-        const vector = bufferToFloat32Array(embeddingBuffer);
-        store.add(key, Array.from(vector), metadata);
-        rebuiltCount += 1;
-      }
-
-      store.save();
-
-      if (backedUpIndex && existsSync(backupIndexPath)) {
-        unlinkSync(backupIndexPath);
-      }
-      if (backedUpMetadata && existsSync(backupMetadataPath)) {
-        unlinkSync(backupMetadataPath);
-      }
-
-      this.logger.gc("info", "Rebuilt vector store to avoid native remove", {
-        excludedChunks: excludedSet.size,
-        rebuiltChunks: rebuiltCount,
-        skippedChunks: skippedCount,
-      });
-    } catch (error) {
+  private loadPublishedVectors(dimensions: number): VectorStore {
+    const backup = this.vectorPublicationBackupPath();
+    for (let attempt = 0; ; attempt++) {
+      const pending = existsSync(backup);
+      const base = path.join(pending ? backup : this.indexPath, "vectors");
+      const store = new VectorStore(base, dimensions);
       try {
-        store.clear();
-      } catch {
-        // Ignore best-effort cleanup before restore.
+        if (existsSync(base) || existsSync(`${base}.meta.json`)) store.loadStrict();
+        if (pending === existsSync(backup)) return store;
+      } catch (error) {
+        if (pending === existsSync(backup) || attempt > 0) throw error;
       }
+      if (attempt > 0) throw new Error("Vector publication changed while opening it; retry the query.");
+    }
+  }
 
-      if (existsSync(storeIndexPath)) {
-        unlinkSync(storeIndexPath);
-      }
-      if (existsSync(storeMetadataPath)) {
-        unlinkSync(storeMetadataPath);
-      }
+  private linkVectorSnapshot(source: string, target: string): void {
+    try {
+      linkSync(source, target);
+    } catch (error) {
+      if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      copyFileSync(source, target);
+    }
+  }
 
-      if (backedUpIndex && existsSync(backupIndexPath)) {
-        renameSync(backupIndexPath, storeIndexPath);
+  private restoreVectorPublication(): void {
+    const backup = this.vectorPublicationBackupPath();
+    if (!existsSync(backup)) return;
+    const temporary = createLeaseTemporaryPath(backup, this.requireActiveLease().owner);
+    mkdirSync(temporary);
+    try {
+      const names = ["vectors", "vectors.meta.json"];
+      const present = names.map((name) => existsSync(path.join(backup, name)));
+      if (present[0] !== present[1]) throw new Error("Incomplete vector publication backup.");
+      for (const name of names) {
+        const target = path.join(this.indexPath, name);
+        if (present[0]) {
+          const staged = path.join(temporary, name);
+          this.linkVectorSnapshot(path.join(backup, name), staged);
+          retryTransientFilesystemOperation(() => renameSync(staged, target));
+        } else {
+          removeLeaseTemporaryPath(target);
+        }
       }
-      if (backedUpMetadata && existsSync(backupMetadataPath)) {
-        renameSync(backupMetadataPath, storeMetadataPath);
-      }
+      retryTransientFilesystemOperation(() => renameSync(backup, path.join(temporary, "previous")));
+    } finally {
+      removeLeaseTemporaryPath(temporary);
+    }
+  }
 
-      if (backedUpIndex || backedUpMetadata) {
-        store.load();
-      }
+  private maybeCompactTombstones(store: VectorStore): boolean {
+    const retired = store.retiredCount();
+    if (retired < TOMBSTONE_COMPACTION_MIN_RETIRED) return false;
+    const ratio = store.retiredRatio();
+    if (ratio < TOMBSTONE_COMPACTION_MIN_RATIO) return false;
+    const activeBefore = store.count();
+    const startedAt = performance.now();
+    try {
+      store.compact();
+      this.logger.info("Compacted retired vectors during manual indexing", {
+        retiredBefore: retired,
+        ratioBefore: ratio,
+        activeVectors: activeBefore,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+      return true;
+    } catch (error) {
+      // Compaction is an optimization. A failure leaves the live graph and its
+      // retired mappings untouched, so publishing the existing graph is valid.
+      this.logger.warn("Tombstone compaction failed; publishing existing vector graph", {
+        retired,
+        ratio,
+        error: getErrorMessage(error),
+      });
+      return false;
+    }
+  }
 
-      throw error;
+  private publishVectors(store: VectorStore): void {
+    const backup = this.vectorPublicationBackupPath();
+    const stage = createLeaseTemporaryPath(backup, this.requireActiveLease().owner);
+    const previous = path.join(stage, "previous");
+    mkdirSync(previous, { recursive: true });
+    try {
+      const names = ["vectors", "vectors.meta.json"];
+      store.saveTo(path.join(stage, names[0]), path.join(stage, names[1]));
+      const present = names.map((name) => existsSync(path.join(this.indexPath, name)));
+      if (present[0] !== present[1]) throw new Error("Cannot replace an incomplete vector publication.");
+      if (present[0]) {
+        for (const name of names) this.linkVectorSnapshot(path.join(this.indexPath, name), path.join(previous, name));
+      }
+      // Old files stay readable during staging and while the two names are swapped.
+      retryTransientFilesystemOperation(() => renameSync(previous, backup));
+      try {
+        for (const name of names) {
+          retryTransientFilesystemOperation(() => renameSync(path.join(stage, name), path.join(this.indexPath, name)));
+        }
+        retryTransientFilesystemOperation(() => renameSync(backup, previous));
+      } catch (error) {
+        try {
+          this.restoreVectorPublication();
+        } catch (restoreError) {
+          throw new AggregateError([error, restoreError], "Could not publish vectors or restore the previous vector pair.", { cause: restoreError });
+        }
+        throw error;
+      }
+    } finally {
+      removeLeaseTemporaryPath(stage);
     }
   }
 
@@ -4483,6 +4493,7 @@ export class Indexer {
       path.join(this.indexPath, "vectors"),
       path.join(this.indexPath, "vectors.usearch"),
       path.join(this.indexPath, "vectors.meta.json"),
+      this.vectorPublicationBackupPath(),
       path.join(this.indexPath, "inverted-index.json"),
     ];
 
@@ -5283,6 +5294,7 @@ export class Indexer {
         options.heartbeat,
         options.onProviderError,
         options.diagnostics,
+        options.compactTombstones === true,
       );
     }, options.signal);
   }
@@ -5349,6 +5361,7 @@ export class Indexer {
     heartbeat?: () => void | Promise<void>,
     onProviderError?: (error: ProviderRequestError) => void,
     collectDiagnostics?: boolean,
+    compactTombstones = false,
   ): Promise<IndexStats> {
     throwIfOperationAborted(signal);
     const { store, provider, invertedIndex, database, configuredProviderInfo } = stateReady
@@ -6405,8 +6418,10 @@ export class Indexer {
               existsSync(vectorPath) &&
               existsSync(`${vectorPath}.meta.json`);
           }
-          if (removalOnly || backfilledBlameMetadata || shouldFingerprintLegacyPair || removedStoredChunks) {
-            requireLoadedCapability(store, "vector store").save();
+          const compacted = compactTombstones &&
+            this.maybeCompactTombstones(requireLoadedCapability(store, "vector store"));
+          if (removalOnly || backfilledBlameMetadata || shouldFingerprintLegacyPair || removedStoredChunks || compacted) {
+            this.publishVectors(requireLoadedCapability(store, "vector store"));
           }
           if (removalOnly || removedStoredChunks || keywordTokenizerUpdated) {
             this.saveInvertedIndex(invertedIndex);
@@ -6470,7 +6485,10 @@ export class Indexer {
         previousBranchSymbolIdSet, stagedSymbolIds, allSymbolIds,
       );
 
-      if (!isStructural) requireLoadedCapability(store, "vector store").save();
+      if (!isStructural && compactTombstones) {
+        this.maybeCompactTombstones(requireLoadedCapability(store, "vector store"));
+      }
+      if (!isStructural) this.publishVectors(requireLoadedCapability(store, "vector store"));
       if (!isStructural) this.saveInvertedIndex(invertedIndex);
       saveFilePolicies();
       if (!isStructural) {
@@ -6674,7 +6692,8 @@ export class Indexer {
   } {
     let branchChunkIds: Set<string> | null = null;
     let branchSymbolIds: Set<string> | null = null;
-    if (this.shouldFilterRetrievalByBranch(filterByBranch)) {
+    if (this.shouldFilterRetrievalByBranch(filterByBranch) ||
+      (filterByBranch && database.getMetadata(this.getCallGraphResolutionMetadataKey()) !== null)) {
       const branchCatalogKeys = this.getBranchCatalogKeys();
       branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
       if (includeBranchSymbols) {
@@ -6684,7 +6703,7 @@ export class Indexer {
     const temporalChunkIds = this.getTemporalChunkIds(database, options);
     const hasInitializedBranchCatalog = branchChunkIds !== null
       && (database.getAllBranches().length > 0
-        || database.getMetadata(this.getCallGraphResolutionMetadataKey()) !== null);
+        || initialized);
     return {
       branchChunkIds,
       branchSymbolIds,
@@ -6773,30 +6792,37 @@ export class Indexer {
     shouldPrefilter: boolean,
     search: (limit: number) => T[],
     getChunkId: (candidate: T) => string,
+    filterCandidates?: (candidates: T[]) => T[],
   ): T[] {
     const normalizedLimit = Math.max(0, Math.floor(initialLimit));
     if (normalizedLimit === 0) return [];
-    if (!shouldPrefilter || !allowedChunkIds) {
+    const allowed = shouldPrefilter ? allowedChunkIds : null;
+    if (!allowed && !filterCandidates) {
       return search(normalizedLimit);
     }
 
-    const targetCount = Math.min(normalizedLimit, allowedChunkIds.size);
+    const targetCount = Math.min(normalizedLimit, allowed?.size ?? totalCount);
     if (targetCount === 0 || totalCount === 0) return [];
 
     let requestedLimit = Math.min(normalizedLimit, totalCount);
     while (true) {
+      // Refill from the raw native result count. A filtered out stale or
+      // disallowed candidate must not look like native exhaustion.
       const results = search(requestedLimit);
-      const allowedResults = results.filter((candidate) => allowedChunkIds.has(getChunkId(candidate)));
+      const allowedResults = allowed
+        ? results.filter((candidate) => allowed.has(getChunkId(candidate)))
+        : results;
+      const filteredResults = filterCandidates ? filterCandidates(allowedResults) : allowedResults;
       if (
-        allowedResults.length >= targetCount
+        filteredResults.length >= targetCount
         || results.length < requestedLimit
         || requestedLimit >= totalCount
       ) {
-        return allowedResults;
+        return filteredResults;
       }
 
       const nextLimit = Math.min(totalCount, Math.max(requestedLimit + 1, requestedLimit * 2));
-      if (nextLimit === requestedLimit) return allowedResults;
+      if (nextLimit === requestedLimit) return filteredResults;
       requestedLimit = nextLimit;
     }
   }
@@ -6844,6 +6870,7 @@ export class Indexer {
 
   private searchSemanticCandidates(
     store: VectorStore,
+    database: Database,
     embedding: number[],
     initialLimit: number,
     branchChunkIds: Set<string> | null,
@@ -6857,6 +6884,24 @@ export class Indexer {
     const availableCount = temporalChunkIds?.size ?? store.count();
     if (availableCount === 0) return [];
     const allowedIds = temporalChunkIds === null ? undefined : Array.from(temporalChunkIds);
+    const currentById = new Map<string, boolean>();
+    const filterCurrent = (candidates: RankedCandidate[]): RankedCandidate[] => {
+      const pending = new Map<string, string>();
+      for (const { id, metadata } of candidates) {
+        if (metadata.embeddingKey && !currentById.has(id)) {
+          pending.set(id, metadata.embeddingKey);
+        }
+      }
+      if (pending.size > 0) {
+        // One batched lookup per expansion; cached across growth steps.
+        const hashes = database.getChunkHashes(Array.from(pending.keys()));
+        for (const [id, embeddingKey] of pending) {
+          currentById.set(id, hashes.get(id) === embeddingKey);
+        }
+      }
+      return candidates.filter(({ id, metadata }) =>
+        !metadata.embeddingKey || currentById.get(id) === true);
+    };
     return this.searchCandidatesWithAllowedIds(
       Math.min(initialLimit, availableCount),
       availableCount,
@@ -6864,6 +6909,7 @@ export class Indexer {
       shouldPrefilterByBranch,
       (requestedLimit) => store.search(embedding, requestedLimit, allowedIds),
       (candidate) => candidate.id,
+      filterCurrent,
     );
   }
 
@@ -6954,6 +7000,7 @@ export class Indexer {
     const semanticCandidates = embedding
       ? this.searchSemanticCandidates(
           requireLoadedCapability(store, "vector store"),
+          database,
           embedding,
           candidateLimit,
           branchChunkIds,
@@ -7291,10 +7338,17 @@ export class Indexer {
           return chunk ? [[chunkId, this.chunkMetadataFromData(chunk)] as const] : [];
         })));
 
+    const guardedIds = store
+      ? Array.from(scores.keys()).filter((chunkId) => metadataMap.get(chunkId)?.embeddingKey)
+      : [];
+    const currentHashes = guardedIds.length > 0
+      ? database.getChunkHashes(guardedIds)
+      : new Map<string, string>();
     const results: Array<{ id: string; score: number; metadata: ChunkMetadata }> = [];
     for (const [chunkId, score] of scores) {
       const metadata = metadataMap.get(chunkId);
-      if (metadata && score > 0) {
+      if (metadata && score > 0 && (!store || !metadata.embeddingKey ||
+        currentHashes.get(chunkId) === metadata.embeddingKey)) {
         results.push({ id: chunkId, score, metadata });
       }
     }
@@ -7308,6 +7362,8 @@ export class Indexer {
     const failedBatchesCount = this.getFailedBatchesCount();
     const isStructural = this.config.indexing.mode === "structural";
     const vectorCount = store?.count() ?? 0;
+    const retiredVectorCount = store?.retiredCount();
+    const tombstoneRatio = store?.retiredRatio();
     let indexedChunkCount = vectorCount;
     let branchReadiness: BranchReadiness | undefined;
     let migrationRequired: boolean | undefined;
@@ -7357,6 +7413,9 @@ export class Indexer {
       branchReadiness,
       migrationRequired,
       vectorCount,
+      ...(retiredVectorCount !== undefined && tombstoneRatio !== undefined
+        ? { retiredVectorCount, tombstoneRatio }
+        : {}),
       indexedChunkCount,
       checkoutBranch,
       provider: isStructural ? "none" : configuredProviderInfo?.provider ?? "unavailable",
@@ -7406,6 +7465,21 @@ export class Indexer {
     }
     if (this.getFailedBatchesCount() > 0) {
       return { readable: true, current: false, reason: "failed-batches" };
+    }
+    if (this.getBranchReadiness(database).state === "missing") {
+      return { readable: false, current: false, reason: "missing" };
+    }
+    if (!this.areBranchMigrationVersionsCurrent(database)) {
+      return { readable: true, current: false, reason: "migration-required" };
+    }
+    // Identify a different checkout before the less specific source-change reasons.
+    if (isGitRepo(this.materializedProjectRoot)) {
+      const currentCommit = await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", options.signal);
+      await options.heartbeat?.();
+      throwIfOperationAborted(options.signal);
+      if (this.getStoredBranchCommit(database) !== currentCommit) {
+        return { readable: true, current: false, reason: "branch-changed" };
+      }
     }
 
     this.fileHashCache.clear();
@@ -7482,22 +7556,6 @@ export class Indexer {
     await options.heartbeat?.();
     throwIfOperationAborted(options.signal);
 
-    if (!this.areBranchMigrationVersionsCurrent(database)) {
-      return { readable: true, current: false, reason: "migration-required" };
-    }
-
-    if (isGitRepo(this.materializedProjectRoot)) {
-      const currentCommit = await resolveLocalGitCommit(
-        this.materializedProjectRoot,
-        "HEAD",
-        options.signal,
-      );
-      await options.heartbeat?.();
-      throwIfOperationAborted(options.signal);
-      if (this.getStoredBranchCommit(database) !== currentCommit) {
-        return { readable: true, current: false, reason: "branch-changed" };
-      }
-    }
     // Current source and valid vectors remain searchable when only keyword reads degrade.
     if (readIssues.length > 0) {
       return { readable: true, current: false, reason: "keyword-index-unreadable" };
@@ -7528,6 +7586,7 @@ export class Indexer {
         options.heartbeat,
         options.onProviderError,
         options.diagnostics,
+        options.compactTombstones === true,
       );
     }, options.signal);
   }
@@ -7564,7 +7623,7 @@ export class Indexer {
     const clearedBranchKeys = database.getAllBranches();
     if (this.config.indexing.mode !== "structural") {
       requireLoadedCapability(store, "vector store").clear();
-      requireLoadedCapability(store, "vector store").save();
+      this.publishVectors(requireLoadedCapability(store, "vector store"));
     }
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") this.saveInvertedIndex(invertedIndex);
@@ -7691,7 +7750,7 @@ export class Indexer {
     const clearedBranchKeys = database.getAllBranches();
     if (this.config.indexing.mode !== "structural") {
       requireLoadedCapability(store, "vector store").clear();
-      requireLoadedCapability(store, "vector store").save();
+      this.publishVectors(requireLoadedCapability(store, "vector store"));
     }
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") {
@@ -7795,7 +7854,7 @@ export class Indexer {
 
     if (removedChunkKeys.length > 0) {
       if (this.config.indexing.mode !== "structural") {
-        this.rebuildVectorStoreExcludingChunkIds(requireLoadedCapability(store, "vector store"), database, removedChunkKeys);
+        requireLoadedCapability(store, "vector store").retireBatch(removedChunkKeys);
       }
       for (const key of removedChunkKeys) {
         invertedIndex.removeChunk(key);
@@ -7823,7 +7882,7 @@ export class Indexer {
     const removedCount = removedChunkKeys.length;
 
     if (removedCount > 0) {
-      if (this.config.indexing.mode !== "structural") requireLoadedCapability(store, "vector store").save();
+      if (this.config.indexing.mode !== "structural") this.publishVectors(requireLoadedCapability(store, "vector store"));
       if (this.config.indexing.mode !== "structural") this.saveInvertedIndex(invertedIndex);
       throwIfOperationAborted(options.signal);
     }
@@ -7859,6 +7918,8 @@ export class Indexer {
         gcOrphanChunks: 0,
         gcOrphanSymbols: 0,
         gcOrphanCallEdges: 0,
+        retiredVectorCount: 0,
+        tombstoneRatio: 0,
         resetCorruptedIndex: true,
         warning: this.getCorruptedIndexWarning(path.join(this.indexPath, "codebase.db")),
       };
@@ -7882,6 +7943,8 @@ export class Indexer {
       gcOrphanChunks,
       gcOrphanSymbols,
       gcOrphanCallEdges,
+      retiredVectorCount: store?.retiredCount() ?? 0,
+      tombstoneRatio: store?.retiredRatio() ?? 0,
     };
   }
 
@@ -7991,7 +8054,7 @@ export class Indexer {
 
     const remaining = this.getFailedBatchesCount();
     if (succeeded > 0) {
-      requireLoadedCapability(store, "vector store").save();
+      this.publishVectors(requireLoadedCapability(store, "vector store"));
       this.saveInvertedIndex(invertedIndex);
     }
 
@@ -8155,6 +8218,7 @@ export class Indexer {
     const vectorStartTime = performance.now();
     const semanticCandidates = this.searchSemanticCandidates(
       requireLoadedCapability(store, "vector store"),
+      database,
       embedding,
       limit * 2,
       branchChunkIds,

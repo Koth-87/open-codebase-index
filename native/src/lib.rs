@@ -302,10 +302,39 @@ impl VectorStore {
             .map_err(|e| Error::from_reason(e.to_string()))
     }
 
+    /// Retires active mappings without touching the native graph, returning the
+    /// number of keys that were actually retired.
+    #[napi]
+    pub fn retire_batch(&mut self, ids: Vec<String>) -> Result<u32> {
+        let mut retired = 0u32;
+        for id in &ids {
+            if self
+                .inner
+                .remove(id)
+                .map_err(|e| Error::from_reason(e.to_string()))?
+            {
+                retired += 1;
+            }
+        }
+        Ok(retired)
+    }
+
     #[napi]
     pub fn save(&mut self) -> Result<()> {
         self.inner
             .save()
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    /// Publishes the in-memory store to explicit artifact paths. The configured
+    /// paths stay unchanged so a staged save can be swapped in by the caller.
+    #[napi]
+    pub fn save_to(&mut self, index_path: String, metadata_path: String) -> Result<()> {
+        self.inner
+            .save_to(
+                std::path::Path::new(&index_path),
+                std::path::Path::new(&metadata_path),
+            )
             .map_err(|e| Error::from_reason(e.to_string()))
     }
 
@@ -345,6 +374,28 @@ impl VectorStore {
     #[napi]
     pub fn count(&self) -> u32 {
         self.inner.count() as u32
+    }
+
+    #[napi]
+    pub fn retired_count(&self) -> u32 {
+        self.inner.retired_count() as u32
+    }
+
+    /// Fraction of native nodes that are retired tombstones (0.0 when empty).
+    #[napi]
+    pub fn retired_ratio(&self) -> f64 {
+        self.inner.retired_ratio()
+    }
+
+    /// Rebuilds the native graph without retired nodes. Explicit maintenance
+    /// only; callers must not invoke this from background maintenance paths.
+    /// Returns the number of tombstones dropped, or 0 when none were present.
+    #[napi]
+    pub fn compact(&mut self) -> Result<u32> {
+        self.inner
+            .compact()
+            .map(|dropped| dropped as u32)
+            .map_err(|e| Error::from_reason(e.to_string()))
     }
 
     #[napi]

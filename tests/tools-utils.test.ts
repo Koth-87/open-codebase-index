@@ -217,6 +217,28 @@ describe("tools utils", () => {
       expect(result).toContain("compatible");
     });
 
+    it("should show retired vector count and ratio without changing the active count", () => {
+      const status: StatusResult = {
+        indexed: true,
+        mode: "hybrid",
+        vectorCount: 750,
+        retiredVectorCount: 250,
+        tombstoneRatio: 0.25,
+        provider: "openai",
+        model: "text-embedding-3-small",
+        indexPath: "/tmp/index",
+        currentBranch: "default",
+        baseBranch: "default",
+        compatibility: { compatible: true },
+        failedBatchesCount: 0,
+        failedBatchesPath: undefined,
+      };
+      const result = formatStatus(status);
+
+      expect(result).toContain("Indexed chunks: 750");
+      expect(result).toContain("Retired vectors (excluded from search): 250 (25.0% of stored vectors)");
+    });
+
     it("should show branch info when not on default branch", () => {
       const status: StatusResult = {
         indexed: true,
@@ -625,6 +647,22 @@ describe("tools utils", () => {
       });
 
       expect(result).toBe("Index is healthy. No stale entries found.");
+    });
+
+    it("should show retired vectors even when no stale entries were removed", () => {
+      const result = formatHealthCheck({
+        removed: 0,
+        filePaths: [],
+        gcOrphanEmbeddings: 0,
+        gcOrphanChunks: 0,
+        gcOrphanSymbols: 0,
+        gcOrphanCallEdges: 0,
+        retiredVectorCount: 300,
+        tombstoneRatio: 0.375,
+      });
+
+      expect(result).not.toBe("Index is healthy. No stale entries found.");
+      expect(result).toContain("Retired vectors (excluded from search): 300 (37.5% of stored vectors)");
     });
 
     it("should show removed stale entries", () => {

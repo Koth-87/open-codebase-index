@@ -34,6 +34,12 @@ pub struct ChunkData {
 }
 
 #[napi(object)]
+pub struct ChunkHashData {
+    pub chunk_id: String,
+    pub content_hash: String,
+}
+
+#[napi(object)]
 pub struct BranchDelta {
     pub added: Vec<String>,
     pub removed: Vec<String>,
@@ -408,6 +414,21 @@ impl Database {
                 page_end: row.page_end,
                 source_text: row.source_text,
             }))
+        })
+    }
+
+    #[napi]
+    pub fn get_chunk_hashes(&self, chunk_ids: Vec<String>) -> Result<Vec<ChunkHashData>> {
+        self.with_conn(|conn| {
+            let rows = db::get_chunk_hashes(conn, &chunk_ids)
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            Ok(rows
+                .into_iter()
+                .map(|(chunk_id, content_hash)| ChunkHashData {
+                    chunk_id,
+                    content_hash,
+                })
+                .collect())
         })
     }
 

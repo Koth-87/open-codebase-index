@@ -85,12 +85,15 @@ describe("compatibility record publication recovery", () => {
         version: interrupted["index.version"] ?? null, pathStorage: interrupted["index.pathStorageVersion"] ?? null,
         dimensions: interrupted["index.embeddingDimensions"] ?? null,
       }), "next", next.error ?? "ok", "embedded", next.embedded);
-      // Saved vectors without a committed catalog are leftovers of this format, not a foreign index.
-      // The vector store is the resume authority: its durable vectors are reused.
+      // The embedding and its catalog row rolled back together. Never promote
+      // a speculative vector without a committed ownership and input record.
       expect(next.error).toBeUndefined();
-      expect(next.embedded).toBe(0);
+      expect(next.embedded).toBe(1);
       expect(h.catalogChunkFiles(h.projectA, scope)).toEqual(["alpha.ts"]);
       expect(await h.searchNames(h.projectA, scope, "alphaOne")).toContain("alphaOne");
+      const unchanged = await h.attempt(h.projectA, scope);
+      expect(unchanged.error).toBeUndefined();
+      expect(unchanged.embedded).toBe(0);
     },
     60_000,
   );

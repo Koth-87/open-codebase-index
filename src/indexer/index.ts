@@ -1931,6 +1931,7 @@ export class Indexer {
       database.deleteMetadata(this.getBranchCommitMetadataKeyForCatalogKey(branchKey));
       database.deleteMetadata(`index.kbFileProofs.${branchMigrationMetadataSuffix(branchKey)}`);
       database.deleteMetadata(`index.xmlPolicy.${branchMigrationMetadataSuffix(branchKey)}`);
+      database.deleteMetadata(`index.inputIncomplete.${branchMigrationMetadataSuffix(branchKey)}`);
     }
   }
 
@@ -4694,11 +4695,14 @@ export class Indexer {
     database: Database,
     forcedReembed: "none" | "complete" | "incomplete" | "input-failed",
   ): void {
+    const resumeKey = this.getBranchMigrationMetadataKey("index.inputIncomplete");
     if (forcedReembed === "input-failed") {
       // An embedding-only retry cannot recover files that were never prepared.
       database.deleteMetadata(this.getProjectMigrationFinalizedMetadataKey());
+      database.setMetadata(resumeKey, EMBEDDING_STRATEGY_VERSION);
       return;
     }
+    if (forcedReembed !== "none") database.deleteMetadata(resumeKey);
     if (this.config.scope !== "global") {
       database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
       return;
@@ -5430,6 +5434,10 @@ export class Indexer {
       || previousBranchChunkIds.length > 0
       || database.getAllBranches().length > 0;
     const forceScopedReembed = !isStructural && scopedRoots !== null && database.getMetadata(this.getProjectForceReembedMetadataKey()) === "true";
+    // Re-prepare the whole scope after a transient failure. Only a committed
+    // partial pass may reuse the new strategy's exact input-key cache.
+    const resumePrepared = forceScopedReembed && previousBranchChunkIds.length > 0 &&
+      database.getMetadata(this.getBranchMigrationMetadataKey("index.inputIncomplete")) === EMBEDDING_STRATEGY_VERSION;
     const failedForcedChunkIds = new Set<string>();
     let scopedReembedInputFailed = false;
 
@@ -5614,6 +5622,7 @@ export class Indexer {
         // throw here previously tore down the entire run. Skip the file and
         // continue so the remaining files index.
         stats.skippedFiles.push({ path: this.toCanonicalFilePath(file.path), reason: "unreadable" });
+        if (forceScopedReembed) scopedReembedInputFailed = true;
         if (diagnostics) diagnostics.preparation.readFailures++;
         this.logger.warn("Skipped unreadable file during indexing", {
           path: file.path,
@@ -5955,7 +5964,9 @@ export class Indexer {
               : getErrorMessage(error);
             stats.parseFailures.push(`${descriptor.storedPath}: ${diagnostic}`);
           }, diagnostics?.preparation, isStructural && this.config.scope === "project" && !scipConfig.enabled);
-        if (forceScopedReembed && parsedFiles.length !== descriptorBatch.length) {
+        // Deterministic unsupported inputs keep their byte proof. Only
+        // omissions without a proof require a retry of this migration.
+        if (forceScopedReembed && descriptorBatch.some(file => !currentFileHashes.has(file.storedPath))) {
           scopedReembedInputFailed = true;
         }
         const parseMs = performance.now() - parseStartTime;
@@ -5976,8 +5987,10 @@ export class Indexer {
           const parsed = entry.prepared;
           const descriptor = entry.descriptor;
           const sourceContent = entry.sourceContent;
-          if (forceScopedReembed && parsed.parseFailed) scopedReembedInputFailed = true;
-          if (this.isolatedGit && parsed.parseFailed) currentFileHashes.delete(descriptor.storedPath);
+          if (this.isolatedGit && parsed.parseFailed) {
+            currentFileHashes.delete(descriptor.storedPath);
+            if (forceScopedReembed) scopedReembedInputFailed = true;
+          }
 
           if (
             parsed.parseFailed === true
@@ -6196,7 +6209,7 @@ export class Indexer {
             rateLimitState,
             failedState: failedProcessing.state,
             attemptCounts: new Map<string, number>(),
-            forceReembed: forceScopedReembed,
+            forceReembed: forceScopedReembed && !resumePrepared,
             reuseCachedEmbeddings: true,
             diagnostics: run,
             incrementRepeatedFailures: true,
@@ -6294,7 +6307,7 @@ export class Indexer {
           rateLimitState,
           failedState: failedProcessing.state,
           attemptCounts,
-          forceReembed: forceScopedReembed,
+          forceReembed: forceScopedReembed && !resumePrepared,
           reuseCachedEmbeddings: true,
           diagnostics: run,
           incrementRepeatedFailures: true,
@@ -7463,6 +7476,9 @@ export class Indexer {
     }
     if (this.getFailedBatchesCount() > 0) {
       return { readable: true, current: false, reason: "failed-batches" };
+    }
+    if (this.hasProjectForceReembedPending()) {
+      return { readable: true, current: false, reason: "metadata-changed" };
     }
     if (this.getBranchReadiness(database).state === "missing") {
       return { readable: false, current: false, reason: "missing" };

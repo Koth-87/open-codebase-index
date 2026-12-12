@@ -101,10 +101,13 @@ describe("preparation failures during forced recovery", () => {
     expect(forced.error).toBeUndefined();
     expect(forced.stats?.parseFailures.join("\n")).toContain("[PARSER_UNAVAILABLE]");
     expect(h.catalogChunkFiles(h.projectA, "global")).toEqual(["alpha.ts"]);
-    // Immediately after the failed run: the migration is reported complete for the
-    // preparable files, and the omitted PDF carries no proof, so it stays eligible.
-    expect(h.meta()[h.keys(h.projectA).pending]).toBeUndefined();
-    expect(h.meta()[h.keys(h.projectA).strategy]).toBe("3");
+    // Never declare a transiently incomplete pass migrated. The successful
+    // portion remains reusable on the next ordinary refresh.
+    expect(h.meta()[h.keys(h.projectA).pending]).toBe("true");
+    expect(h.meta()[h.keys(h.projectA).strategy]).toBeUndefined();
+    expect(h.meta()[h.keys(h.projectA).finalized]).toBeUndefined();
+    expect(await h.run(h.projectA, "global", indexer => indexer.getIndexFreshness(), PDF))
+      .toMatchObject({ current: false });
     expect(h.fileProofNames()).not.toContain("guide.pdf");
 
     pdfControl.parserUnavailable = false;
@@ -148,7 +151,8 @@ describe("preparation failures during forced recovery", () => {
     report("read-forced", forced.stats, { embedded: forced.embedded });
     expect(forced.error).toBeUndefined();
     expect(forced.stats?.parseFailures.join("\n")).toContain("EBUSY");
-    expect(h.meta()[h.keys(h.projectA).pending]).toBeUndefined();
+    expect(h.meta()[h.keys(h.projectA).pending]).toBe("true");
+    expect(h.meta()[h.keys(h.projectA).strategy]).toBeUndefined();
     expect(h.fileProofNames()).not.toContain("guide.pdf");
     expect(h.catalogChunkFiles(h.projectA, "global")).toEqual(["alpha.ts"]);
 
@@ -156,6 +160,8 @@ describe("preparation failures during forced recovery", () => {
     const next = await h.attempt(h.projectA, "global", PDF);
     report("read-next", next.stats, { embedded: next.embedded });
     expect(next.embedded).toBe(1);
+    expect(h.meta()[h.keys(h.projectA).pending]).toBeUndefined();
+    expect(h.meta()[h.keys(h.projectA).strategy]).toBe("3");
     expect(h.catalogChunkFiles(h.projectA, "global")).toEqual(["alpha.ts", "guide.pdf"]);
   });
 

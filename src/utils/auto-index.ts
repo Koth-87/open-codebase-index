@@ -1,9 +1,5 @@
 import type { ParsedCodebaseIndexConfig } from "../config/schema.js";
 import type { HostMode } from "../config/host.js";
-import {
-  TOMBSTONE_COMPACTION_MIN_RATIO,
-  TOMBSTONE_COMPACTION_MIN_RETIRED,
-} from "../indexer/index.js";
 import type {
   Indexer,
   IndexFreshnessReason,
@@ -104,6 +100,12 @@ interface AutoIndexRegistration {
 interface IndexRequest {
   allowDisabledAutoIndex?: boolean;
   checkFreshness: boolean;
+  /**
+   * Explicit CLI-only opt-in. Only a manual request can carry this, and it is
+   * dropped when the requesting manual consumer detaches.
+   */
+  compact?: boolean;
+  compactConsumerIds?: Set<symbol>;
   force: boolean;
   hasIndependentOwner?: boolean;
   manualConsumerIds?: Set<symbol>;
@@ -285,9 +287,15 @@ function mergeRequests(current: IndexRequest | null, next: IndexRequest): IndexR
     ...(current.manualConsumerIds ?? []),
     ...(next.manualConsumerIds ?? []),
   ]);
+  const compactConsumerIds = new Set([
+    ...(current.compactConsumerIds ?? []),
+    ...(next.compactConsumerIds ?? []),
+  ]);
   return {
     allowDisabledAutoIndex: current.allowDisabledAutoIndex || next.allowDisabledAutoIndex,
     checkFreshness: current.checkFreshness && next.checkFreshness,
+    compact: current.compact === true || next.compact === true,
+    ...(compactConsumerIds.size > 0 ? { compactConsumerIds } : {}),
     force: current.force || next.force,
     hasIndependentOwner: requestHasIndependentOwner(current) || requestHasIndependentOwner(next),
     ...(manualConsumerIds.size > 0 ? { manualConsumerIds } : {}),
@@ -424,6 +432,7 @@ class AutoIndexCoordinator {
     onProviderError?: NonNullable<Parameters<Indexer["index"]>[1]>["onProviderError"],
     setPhase?: NonNullable<Parameters<Indexer["index"]>[1]>["setPhase"],
     diagnostics?: boolean,
+    compact = false,
   ): Promise<CoordinatedIndexResult> {
     const attach = async (): Promise<CoordinatedIndexResult> => {
       throwIfOperationAborted(signal);
@@ -436,6 +445,8 @@ class AutoIndexCoordinator {
       if (onProviderError) this.manualProviderErrorListeners.set(consumerId, onProviderError);
       const request: IndexRequest = {
         checkFreshness: !force,
+        compact,
+        ...(compact ? { compactConsumerIds: new Set([consumerId]) } : {}),
         force,
         hasIndependentOwner: false,
         manualConsumerIds: new Set([consumerId]),
@@ -455,18 +466,35 @@ class AutoIndexCoordinator {
         if (wasActive && this.activeManualConsumerIds.size === 0 && !this.activeHasIndependentOwner) {
           this.abortController?.abort();
         }
-        if (this.pendingRequest?.manualConsumerIds?.delete(consumerId) === true
-          && this.pendingRequest.manualConsumerIds.size === 0) {
-          if (requestHasIndependentOwner(this.pendingRequest)) {
-            this.pendingRequest = {
-              ...this.pendingRequest,
-              force: false,
-              manualConsumerIds: undefined,
-              onProgress: undefined,
-              source: "watcher",
-            };
-          } else {
-            this.pendingRequest = null;
+        const activeRequest = this.activeRequest;
+        const activeCompactConsumerIds = activeRequest?.compactConsumerIds;
+        if (activeRequest && activeCompactConsumerIds?.delete(consumerId) === true
+          && activeCompactConsumerIds.size === 0) {
+          activeRequest.compact = false;
+          activeRequest.compactConsumerIds = undefined;
+        }
+        const pendingRequest = this.pendingRequest;
+        if (pendingRequest?.manualConsumerIds?.delete(consumerId) === true) {
+          const pendingCompactConsumerIds = pendingRequest.compactConsumerIds;
+          if (pendingCompactConsumerIds?.delete(consumerId) === true
+            && pendingCompactConsumerIds.size === 0) {
+            pendingRequest.compact = false;
+            pendingRequest.compactConsumerIds = undefined;
+          }
+          if (pendingRequest.manualConsumerIds.size === 0) {
+            if (requestHasIndependentOwner(pendingRequest)) {
+              this.pendingRequest = {
+                ...pendingRequest,
+                compact: false,
+                compactConsumerIds: undefined,
+                force: false,
+                manualConsumerIds: undefined,
+                onProgress: undefined,
+                source: "watcher",
+              };
+            } else {
+              this.pendingRequest = null;
+            }
           }
         }
       };
@@ -514,7 +542,8 @@ class AutoIndexCoordinator {
       return Promise.resolve({ outcome: "stopped" });
     }
     if (this.inFlight) {
-      if (request.force && !this.activeRequest?.force) {
+      // A running ordinary job cannot retroactively opt into maintenance.
+      if (request.compact || (request.force && !this.activeRequest?.force)) {
         this.pendingRequest = mergeRequests(this.pendingRequest, request);
         const active = this.inFlight;
         return active.then(() => {
@@ -597,16 +626,23 @@ class AutoIndexCoordinator {
       || (!requestHasIndependentOwner(request) && !hasLiveManualConsumer)) {
       return Promise.resolve({ outcome: "stopped" });
     }
-    this.activeRequest = request;
+    // A compaction opt-in belongs to the manual consumer that requested it. If
+    // that consumer is no longer attached, the request must not compact.
+    const hasLiveCompactConsumer = Array.from(request.compactConsumerIds ?? [])
+      .some((consumerId) => this.manualConsumerIds.has(consumerId));
+    const effectiveRequest = request.compact === true && !hasLiveCompactConsumer
+      ? { ...request, compact: false, compactConsumerIds: undefined }
+      : request;
+    this.activeRequest = effectiveRequest;
     this.activeProviderError = undefined;
     this.activeManualConsumerIds.clear();
-    for (const consumerId of request.manualConsumerIds ?? []) {
+    for (const consumerId of effectiveRequest.manualConsumerIds ?? []) {
       if (this.manualConsumerIds.has(consumerId)) {
         this.activeManualConsumerIds.add(consumerId);
       }
     }
-    this.activeHasIndependentOwner = requestHasIndependentOwner(request);
-    const job = this.run(request);
+    this.activeHasIndependentOwner = requestHasIndependentOwner(effectiveRequest);
+    const job = this.run(effectiveRequest);
     this.inFlight = job;
     void job.then(() => {
       if (this.inFlight !== job) return;
@@ -635,23 +671,6 @@ class AutoIndexCoordinator {
       }
     });
     return job;
-  }
-
-  private async manualIndexNeedsTombstoneCompaction(
-    indexer: Pick<Indexer, "getStatus">,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    try {
-      const status = await indexer.getStatus();
-      this.throwIfCancelled(signal);
-      const retiredVectorCount = status.retiredVectorCount ?? 0;
-      const tombstoneRatio = status.tombstoneRatio ?? 0;
-      return retiredVectorCount >= TOMBSTONE_COMPACTION_MIN_RETIRED &&
-        tombstoneRatio >= TOMBSTONE_COMPACTION_MIN_RATIO;
-    } catch (error) {
-      if (signal.aborted) throw error;
-      return false;
-    }
   }
 
   private async run(request: IndexRequest): Promise<CoordinatedIndexResult> {
@@ -690,6 +709,15 @@ class AutoIndexCoordinator {
         this.manualProviderErrorListeners.get(consumerId)?.(error);
       }
     };
+    // Compaction is only requested while its manual opt-in consumer remains
+    // attached. A detached requester must not compact on a shared continuation.
+    const compactionRequested = (): boolean => {
+      if (request.compact !== true) return false;
+      const compactConsumerIds = request.compactConsumerIds;
+      return compactConsumerIds === undefined
+        ? this.activeManualConsumerIds.size > 0
+        : Array.from(compactConsumerIds).some((consumerId) => this.activeManualConsumerIds.has(consumerId));
+    };
     let retryAttempt = 0;
     while (true) {
       try {
@@ -703,10 +731,7 @@ class AutoIndexCoordinator {
               heartbeat: heartbeatOperation,
             });
             this.throwIfCancelled(controller.signal);
-            const needsManualCompaction = freshness.readable && freshness.current &&
-              request.source === "manual" &&
-              await this.manualIndexNeedsTombstoneCompaction(indexer, controller.signal);
-            if (freshness.readable && freshness.current && !needsManualCompaction) {
+            if (freshness.readable && freshness.current && !compactionRequested()) {
               this.setState("ready", {
                 completedAt: now(),
                 progress: undefined,
@@ -743,7 +768,7 @@ class AutoIndexCoordinator {
           setPhase: setOperationPhase,
           heartbeat: heartbeatOperation,
           onProviderError: reportProviderError,
-          compactTombstones: request.source === "manual",
+          compactTombstones: compactionRequested(),
           ...(this.diagnosticConsumers.size && [...this.diagnosticConsumers].some(id => this.activeManualConsumerIds.has(id))
             ? { diagnostics: true } : {}),
         });
@@ -1131,6 +1156,7 @@ export function runCoordinatedIndex(
   onProviderError?: NonNullable<Parameters<Indexer["index"]>[1]>["onProviderError"],
   setPhase?: NonNullable<Parameters<Indexer["index"]>[1]>["setPhase"],
   diagnostics?: boolean,
+  compact = false,
 ): Promise<CoordinatedIndexResult> | null {
   return getCoordinator(projectRoot, host)?.requestManual(
     force,
@@ -1140,6 +1166,7 @@ export function runCoordinatedIndex(
     onProviderError,
     setPhase,
     diagnostics,
+    compact,
   ) ?? null;
 }
 

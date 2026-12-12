@@ -446,22 +446,47 @@ describe("auto-index coordinator", () => {
     expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: false });
   });
 
-  it("requests tombstone compaction for manual indexing only", async () => {
+  it.each([false, true])(
+    "does not request tombstone compaction for ordinary manual indexing with force=%s",
+    async (force) => {
+      const indexer = new MockIndexer();
+      configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
+
+      await runCoordinatedIndex(projectRoot, "jcode", force);
+      const operation = force ? indexer.forceIndex : indexer.index;
+      expect(operation).toHaveBeenCalledOnce();
+      expect(operation.mock.lastCall?.[1]).toMatchObject({ compactTombstones: false });
+      expect(indexer.getStatus).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requests tombstone compaction only for an explicit manual opt-in", async () => {
     const indexer = new MockIndexer();
     configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
 
-    await runCoordinatedIndex(projectRoot, "jcode", true);
-    expect(indexer.forceIndex).toHaveBeenCalledOnce();
-    expect(indexer.forceIndex.mock.lastCall?.[1]).toMatchObject({ compactTombstones: true });
+    await expect(runCoordinatedIndex(
+      projectRoot,
+      "jcode",
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    )).resolves.toMatchObject({ outcome: "ready" });
+    expect(indexer.index).toHaveBeenCalledOnce();
+    expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: true });
   });
 
-  it("does not skip a fresh manual index when tombstone compaction is due", async () => {
+  it("skips a fresh ordinary manual index regardless of tombstone status", async () => {
     const indexer = new MockIndexer();
     indexer.readable = true;
     indexer.freshness = { readable: true, current: true, reason: "current" };
     indexer.getStatus.mockResolvedValue({
       ...status(true),
-      retiredVectorCount: 255,
+      retiredVectorCount: 256,
       tombstoneRatio: 0.9,
     });
     configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
@@ -469,19 +494,27 @@ describe("auto-index coordinator", () => {
     await expect(runCoordinatedIndex(projectRoot, "jcode", false))
       .resolves.toMatchObject({ outcome: "ready", skipped: true });
     expect(indexer.index).not.toHaveBeenCalled();
+    expect(indexer.getStatus).not.toHaveBeenCalled();
+  });
 
-    indexer.getStatus.mockResolvedValue({
-      ...status(true),
-      retiredVectorCount: 256,
-      tombstoneRatio: 0.25,
-    });
+  it("runs a fresh explicit compact opt-in instead of skipping it", async () => {
+    const indexer = new MockIndexer();
+    indexer.readable = true;
+    indexer.freshness = { readable: true, current: true, reason: "current" };
+    configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
 
-    await expect(startAutoIndex(projectRoot, "jcode"))
-      .resolves.toMatchObject({ outcome: "ready", skipped: true });
-    expect(indexer.index).not.toHaveBeenCalled();
-
-    await expect(runCoordinatedIndex(projectRoot, "jcode", false))
-      .resolves.toMatchObject({ outcome: "ready" });
+    await expect(runCoordinatedIndex(
+      projectRoot,
+      "jcode",
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    )).resolves.toMatchObject({ outcome: "ready" });
     expect(indexer.index).toHaveBeenCalledOnce();
     expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: true });
   });
@@ -713,6 +746,21 @@ describe("auto-index coordinator", () => {
     await expect(retrieval).resolves.toMatchObject({ outcome: "ready" });
   });
 
+  it("runs explicit compaction after an already active ordinary refresh", async () => {
+    const indexer = new MockIndexer();
+    const active = deferred<IndexStats>();
+    indexer.index.mockReturnValueOnce(active.promise).mockResolvedValueOnce(stats());
+    configureAutoIndex(projectRoot, "jcode", config(), () => indexer);
+    const ordinary = requestBackgroundIndex(projectRoot, "jcode");
+    await vi.waitFor(() => expect(indexer.index).toHaveBeenCalledOnce());
+    const compact = runCoordinatedIndex(projectRoot, "jcode", false, undefined, undefined,
+      undefined, undefined, undefined, undefined, true);
+    active.resolve(stats());
+    await expect(ordinary).resolves.toMatchObject({ outcome: "ready" });
+    await expect(compact).resolves.toMatchObject({ outcome: "ready" });
+    expect(indexer.index.mock.calls.map((call) => call[1]?.compactTombstones)).toEqual([false, true]);
+  });
+
   it("removes a queued force index when its only caller cancels", async () => {
     const indexer = new MockIndexer();
     const background = deferred<IndexStats>();
@@ -726,7 +774,18 @@ describe("auto-index coordinator", () => {
     const backgroundJob = requestBackgroundIndex(projectRoot, "jcode");
     await vi.waitFor(() => expect(indexer.index).toHaveBeenCalledOnce());
     const controller = new AbortController();
-    const force = runCoordinatedIndex(projectRoot, "jcode", true, undefined, controller.signal);
+    const force = runCoordinatedIndex(
+      projectRoot,
+      "jcode",
+      true,
+      undefined,
+      controller.signal,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
     controller.abort();
 
     await expect(force).rejects.toBeInstanceOf(OperationCancelledError);
@@ -734,6 +793,8 @@ describe("auto-index coordinator", () => {
     background.resolve(stats());
     await expect(backgroundJob).resolves.toMatchObject({ outcome: "ready" });
     await new Promise((resolve) => setImmediate(resolve));
+    expect(indexer.index).toHaveBeenCalledOnce();
+    expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: false });
     expect(indexer.forceIndex).not.toHaveBeenCalled();
   });
 
@@ -749,7 +810,18 @@ describe("auto-index coordinator", () => {
     await vi.waitFor(() => expect(indexer.index).toHaveBeenCalledOnce());
     const watcher = requestBackgroundIndex(projectRoot, "jcode");
     const controller = new AbortController();
-    const force = runCoordinatedIndex(projectRoot, "jcode", true, undefined, controller.signal);
+    const force = runCoordinatedIndex(
+      projectRoot,
+      "jcode",
+      true,
+      undefined,
+      controller.signal,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
     controller.abort();
 
     await expect(force).rejects.toBeInstanceOf(OperationCancelledError);
@@ -758,6 +830,7 @@ describe("auto-index coordinator", () => {
     await expect(activeJob).resolves.toMatchObject({ outcome: "ready" });
     await expect(watcher).resolves.toMatchObject({ outcome: "ready" });
     expect(indexer.index).toHaveBeenCalledTimes(2);
+    expect(indexer.index.mock.lastCall?.[1]).toMatchObject({ compactTombstones: false });
     expect(indexer.forceIndex).not.toHaveBeenCalled();
   });
 

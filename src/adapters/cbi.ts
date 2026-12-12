@@ -83,7 +83,7 @@ function printCommandUsage(output: TextSink, command: string): void {
   const usage: Record<string, string> = {
     status: "Usage: ocbi status [--check-freshness] [--json] [--project <path>] [--host <mode>] [--config <path>]",
     impact: "Usage: ocbi impact --working-tree [--json] [--project <path>] [--host <mode>] [--config <path>]",
-    index: "Usage: ocbi index [--project <path>] [--host <mode>] [--config <path>] [--force] [--estimate-only] [--dry-run] [--verbose]",
+    index: "Usage: ocbi index [--project <path>] [--host <mode>] [--config <path>] [--force] [--estimate-only] [--dry-run] [--compact] [--verbose]",
     search: "Usage: ocbi search <query> [--limit <n>] [--project <path>] [--host <mode>] [--config <path>]",
     definition: "Usage: ocbi definition <symbol> [--project <path>] [--host <mode>] [--config <path>]",
     graph: "Usage: ocbi graph <callers|callees> <symbol> [--file <path>] [--project <path>] [--host <mode>] [--config <path>]",
@@ -223,6 +223,8 @@ async function runIsolatedCommand(command: string | undefined, args: string[], s
       index += consumed;
     } else if (command === "status" && arg === "--json") {
       json = true;
+    } else if (command === "index" && flag === "--compact") {
+      throw new Error("--compact is not supported in isolated mode.");
     } else if (command === "search" && flag === "--limit") {
       const parsed = optionValue(args, index, "limit");
       limit = Number(parsed.value);

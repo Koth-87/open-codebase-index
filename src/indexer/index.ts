@@ -1,5 +1,5 @@
 import type { Stats } from "fs";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, linkSync, copyFileSync, promises as fsPromises } from "fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
 import * as path from "path";
 import { performance } from "perf_hooks";
 import { execFile } from "child_process";
@@ -48,7 +48,7 @@ import type { SharedPrImpactArgs } from "../tools/contracts.js";
 import type { PrImpactResult } from "./pr-impact-types.js";
 import { UnsupportedIndexOperationError } from "./errors.js";
 export { UnsupportedIndexOperationError } from "./errors.js";
-import { retryTransientFilesystemOperation } from "./transient-filesystem-retry.js";
+import { publicationBackup, publishedDirectory, publishHybrid, recoverPublication } from "./hybrid-publication.js";
 import { getChunkGitBlame, type GitBlameMetadata } from "./git-blame.js";
 import { analyzeQueryIntent, extractFilePathHint, isExplicitIdentifierLookup, stripFilePathHint } from "./intent-aware-ranking.js";
 import {
@@ -1715,6 +1715,16 @@ export class Indexer {
     } catch (error) {
       callbackFailed = true;
       callbackError = error;
+      // Never reuse a mutated in-memory graph after a failed writer. Close
+      // any outstanding transaction before resolving ambiguous commit errors.
+      if (this.initializationMode === "writer" && this.config.indexing.mode !== "structural") {
+        try {
+          this.resetLoadedIndexState();
+          this.restoreVectorPublication();
+        } catch (recoveryError) {
+          callbackError = new AggregateError([error, recoveryError], "Index update failed; publication recovery pending", { cause: error });
+        }
+      }
     }
     if (!callbackFailed) {
       try {
@@ -1799,7 +1809,11 @@ export class Indexer {
     }
   }
 
-  private saveInvertedIndex(invertedIndex: InvertedIndex): void {
+  private saveInvertedIndex(invertedIndex: InvertedIndex, stage?: string): void {
+    if (stage) {
+      invertedIndex.save(path.join(stage, "inverted-index.json"));
+      return;
+    }
     this.atomicPublishSync(
       path.join(this.indexPath, "inverted-index.json"),
       (tempPath) => invertedIndex.save(tempPath),
@@ -2525,12 +2539,7 @@ export class Indexer {
     database.gcOrphanEmbeddings();
     database.gcOrphanChunks();
 
-    // Persist the keyword index before the vector store: a crash between the
-    // two leaves the store as the conservative resume authority, so the next
-    // run re-embeds and repopulates BM25 instead of skipping addChunk for
-    // chunks whose vectors are already durable.
-    this.saveInvertedIndex(invertedIndex);
-    this.publishVectors(store);
+    this.publishVectors(store, invertedIndex);
 
     return {
       removedChunkIds: removedChunkIdList,
@@ -2655,7 +2664,7 @@ export class Indexer {
         // a global clear only wipes the whole shared index when no foreign
         // project data is present, otherwise it stays scoped to the project
         // that started the clear.
-        this.clearGlobalIndexUnlocked(projectRoot, scopedRoots, compatibilityDecision);
+        await this.withMaintenanceTransaction(() => this.clearGlobalIndexUnlocked(projectRoot, scopedRoots, compatibilityDecision));
       }
       await this.healthCheckUnlocked();
       this.logger.info(
@@ -2776,14 +2785,10 @@ export class Indexer {
       this.saveIndexMetadata(configuredProviderInfo);
       this.indexCompatibility = { compatible: true };
     }
+    this.publishVectors(store, invertedIndex);
     database.commitWriteTransaction();
+    this.finishPublication();
     database.beginWriteTransaction();
-    // Persist the keyword index before the vector store: a crash between the
-    // two leaves the store as the conservative resume authority, so the next
-    // run re-embeds and repopulates BM25 instead of skipping addChunk for
-    // chunks whose vectors are already durable.
-    this.saveInvertedIndex(invertedIndex);
-    this.publishVectors(store);
     if (
       failedProcessing.state.recordsWritten > 0
       || failedProcessing.latestById.size > 0
@@ -3788,9 +3793,12 @@ export class Indexer {
   private captureReaderArtifactFingerprint(): ReaderArtifactFingerprint {
     const storePath = path.join(this.indexPath, "vectors");
     const databasePath = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
+    const publication = existsSync(publicationBackup(this.indexPath))
+      ? `${this.getReaderFileFingerprint(publicationBackup(this.indexPath), true)}:${this.database?.getMetadata("index.hybridPublication")}`
+      : "live";
     return {
-      vectors: `${this.getReaderFileFingerprint(storePath)}|${this.getReaderFileFingerprint(`${storePath}.meta.json`)}|${this.getReaderFileFingerprint(this.vectorPublicationBackupPath(), true)}`,
-      keyword: this.getReaderFileFingerprint(path.join(this.indexPath, "inverted-index.json")),
+      vectors: `${this.getReaderFileFingerprint(storePath)}|${this.getReaderFileFingerprint(`${storePath}.meta.json`)}|${publication}`,
+      keyword: `${this.getReaderFileFingerprint(path.join(this.indexPath, "inverted-index.json"))}|${publication}`,
       structuralGeneration: this.getReaderFileFingerprint(this.getStructuralGenerationPath()),
       database: `${this.getReaderFileFingerprint(databasePath)}|${this.getReaderFileFingerprint(`${databasePath}-wal`)}`,
       databaseIdentity: this.getReaderFileFingerprint(databasePath, true),
@@ -3841,8 +3849,8 @@ export class Indexer {
       this.readerArtifactRetryAfter.set(component, Date.now() + READER_ARTIFACT_RETRY_INTERVAL_MS);
     };
 
-    const invertedIndexPath = path.join(this.indexPath, "inverted-index.json");
     const dbPath = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
+    const invertedIndexPath = path.join(isStructural ? this.indexPath : publishedDirectory(this.indexPath, dbPath), "inverted-index.json");
 
     if (
       !isStructural && (
@@ -4012,9 +4020,9 @@ export class Indexer {
     const dimensions = this.configuredProviderInfo.modelInfo.dimensions;
     const storePath = path.join(this.indexPath, "vectors");
     const vectorMetadataPath = `${storePath}.meta.json`;
-    const invertedIndexPath = path.join(this.indexPath, "inverted-index.json");
     const dbPath = path.join(this.indexPath, "codebase.db");
     const readerDbPath = this.readOnlyDatabasePathOverride ?? dbPath;
+    const invertedIndexPath = path.join(mode === "reader" ? publishedDirectory(this.indexPath, readerDbPath) : this.indexPath, "inverted-index.json");
     let dbIsNew = !existsSync(dbPath);
     let unreadableKeywordSnapshot = false;
     const readerArtifactFingerprint = mode === "reader"
@@ -4119,9 +4127,9 @@ export class Indexer {
           this.database = Database.createEmptyReadOnly();
         }
         // A shared catalog can have published chunks even when this branch is unregistered.
-        if (this.isolatedGit && !vectorStoreExists && !vectorMetadataExists &&
+        if (this.isolatedGit && !existsSync(storePath) && !existsSync(vectorMetadataPath) &&
             this.database.hasBranchChunks()) {
-          this.recordReadIssue("vectors", vectorReadFailureMessage);
+          this.recordReadIssue("vectors", this.getVectorReadIssueMessage());
         }
       } else {
         this.database = Database.createEmptyReadOnly();
@@ -4339,57 +4347,33 @@ export class Indexer {
     return null;
   }
 
-  private vectorPublicationBackupPath(): string {
-    return path.join(this.indexPath, "vectors-publish-backup");
-  }
-
   private loadPublishedVectors(dimensions: number): VectorStore {
-    const backup = this.vectorPublicationBackupPath();
+    const db = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
     for (let attempt = 0; ; attempt++) {
-      const pending = existsSync(backup);
-      const base = path.join(pending ? backup : this.indexPath, "vectors");
+      const directory = publishedDirectory(this.indexPath, db);
+      const base = path.join(directory, "vectors");
       const store = new VectorStore(base, dimensions);
       try {
         if (existsSync(base) || existsSync(`${base}.meta.json`)) store.loadStrict();
-        if (pending === existsSync(backup)) return store;
+        if (directory === publishedDirectory(this.indexPath, db)) return store;
       } catch (error) {
-        if (pending === existsSync(backup) || attempt > 0) throw error;
+        if (directory === publishedDirectory(this.indexPath, db) || attempt > 0) throw error;
       }
       if (attempt > 0) throw new Error("Vector publication changed while opening it; retry the query.");
     }
   }
 
-  private linkVectorSnapshot(source: string, target: string): void {
-    try {
-      linkSync(source, target);
-    } catch (error) {
-      if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-      copyFileSync(source, target);
-    }
+  private restoreVectorPublication(): void {
+    recoverPublication(this.indexPath, this.requireActiveLease().owner, this.logger);
   }
 
-  private restoreVectorPublication(): void {
-    const backup = this.vectorPublicationBackupPath();
-    if (!existsSync(backup)) return;
-    const temporary = createLeaseTemporaryPath(backup, this.requireActiveLease().owner);
-    mkdirSync(temporary);
+  private finishPublication(): void {
+    // A failure detaching the committed backup is not a failed transaction.
+    // Readers can resolve it and the next writer will retry before staging.
     try {
-      const names = ["vectors", "vectors.meta.json"];
-      const present = names.map((name) => existsSync(path.join(backup, name)));
-      if (present[0] !== present[1]) throw new Error("Incomplete vector publication backup.");
-      for (const name of names) {
-        const target = path.join(this.indexPath, name);
-        if (present[0]) {
-          const staged = path.join(temporary, name);
-          this.linkVectorSnapshot(path.join(backup, name), staged);
-          retryTransientFilesystemOperation(() => renameSync(staged, target));
-        } else {
-          removeLeaseTemporaryPath(target);
-        }
-      }
-      retryTransientFilesystemOperation(() => renameSync(backup, path.join(temporary, "previous")));
-    } finally {
-      removeLeaseTemporaryPath(temporary);
+      this.restoreVectorPublication();
+    } catch (error) {
+      this.logger.warn("Committed hybrid publication cleanup deferred", { error: getErrorMessage(error) });
     }
   }
 
@@ -4400,57 +4384,48 @@ export class Indexer {
     if (ratio < TOMBSTONE_COMPACTION_MIN_RATIO) return false;
     const activeBefore = store.count();
     const startedAt = performance.now();
-    try {
-      store.compact();
-      this.logger.info("Compacted retired vectors during manual indexing", {
-        retiredBefore: retired,
-        ratioBefore: ratio,
-        activeVectors: activeBefore,
-        durationMs: Math.round(performance.now() - startedAt),
-      });
-      return true;
-    } catch (error) {
-      // Compaction is an optimization. A failure leaves the live graph and its
-      // retired mappings untouched, so publishing the existing graph is valid.
-      this.logger.warn("Tombstone compaction failed; publishing existing vector graph", {
-        retired,
-        ratio,
-        error: getErrorMessage(error),
-      });
-      return false;
-    }
+    store.compact();
+    this.logger.info("Compacted retired vectors in memory; awaiting publication", {
+      retiredBefore: retired,
+      ratioBefore: ratio,
+      activeVectors: activeBefore,
+      durationMs: Math.round(performance.now() - startedAt),
+    });
+    return true;
   }
 
-  private publishVectors(store: VectorStore): void {
-    const backup = this.vectorPublicationBackupPath();
-    const stage = createLeaseTemporaryPath(backup, this.requireActiveLease().owner);
-    const previous = path.join(stage, "previous");
-    mkdirSync(previous, { recursive: true });
+  private publishVectors(store: VectorStore | null, keyword?: InvertedIndex): void {
+    const { database } = this.requireLoadedIndexState();
+    this.restoreVectorPublication();
+    publishHybrid(this.indexPath, this.requireActiveLease().owner, database, this.logger, (stage) => {
+      if (keyword) this.saveInvertedIndex(keyword, stage);
+      store?.saveTo(path.join(stage, "vectors"), path.join(stage, "vectors.meta.json"));
+    });
+  }
+
+  private async withMaintenanceTransaction<T>(operation: () => T | Promise<T>): Promise<T> {
+    if (this.config.indexing.mode === "structural") return operation();
+    const { database } = this.requireLoadedIndexState();
+    database.beginWriteTransaction();
     try {
-      const names = ["vectors", "vectors.meta.json"];
-      store.saveTo(path.join(stage, names[0]), path.join(stage, names[1]));
-      const present = names.map((name) => existsSync(path.join(this.indexPath, name)));
-      if (present[0] !== present[1]) throw new Error("Cannot replace an incomplete vector publication.");
-      if (present[0]) {
-        for (const name of names) this.linkVectorSnapshot(path.join(this.indexPath, name), path.join(previous, name));
+      const result = await operation();
+      // A project-local corruption reset replaces the entire database.
+      if (this.database === database) {
+        database.commitWriteTransaction();
+        this.finishPublication();
       }
-      // Old files stay readable during staging and while the two names are swapped.
-      retryTransientFilesystemOperation(() => renameSync(previous, backup));
-      try {
-        for (const name of names) {
-          retryTransientFilesystemOperation(() => renameSync(path.join(stage, name), path.join(this.indexPath, name)));
-        }
-        retryTransientFilesystemOperation(() => renameSync(backup, previous));
-      } catch (error) {
+      return result;
+    } catch (error) {
+      if (this.database === database) {
         try {
-          this.restoreVectorPublication();
-        } catch (restoreError) {
-          throw new AggregateError([error, restoreError], "Could not publish vectors or restore the previous vector pair.", { cause: restoreError });
+          database.rollbackWriteTransaction();
+        } catch (rollbackError) {
+          this.logger.error("Maintenance rollback failed", { error: getErrorMessage(rollbackError) });
         }
-        throw error;
+        this.resetLoadedIndexState();
+        this.restoreVectorPublication();
       }
-    } finally {
-      removeLeaseTemporaryPath(stage);
+      throw error;
     }
   }
 
@@ -4493,7 +4468,7 @@ export class Indexer {
       path.join(this.indexPath, "vectors"),
       path.join(this.indexPath, "vectors.usearch"),
       path.join(this.indexPath, "vectors.meta.json"),
-      this.vectorPublicationBackupPath(),
+      publicationBackup(this.indexPath),
       path.join(this.indexPath, "inverted-index.json"),
     ];
 
@@ -4576,7 +4551,7 @@ export class Indexer {
   }
 
   private isHybridStoreEmpty(): boolean {
-    if (!this.store || !this.database || !this.invertedIndex || this.store.count() !== 0
+    if (!this.store || !this.database || !this.invertedIndex || this.store.count() !== 0 || this.store.retiredCount() !== 0
       || this.invertedIndex.getDocumentCount() !== 0) {
       return false;
     }
@@ -5282,6 +5257,9 @@ export class Indexer {
 
   async index(onProgress?: ProgressCallback, options: IndexOperationOptions = {}): Promise<IndexStats> {
     throwIfOperationAborted(options.signal);
+    if (options.compactTombstones && (this.enrolledStore || this.config.indexing.mode === "structural")) {
+      throw new Error("Vector compaction requires a standalone hybrid index.");
+    }
     if (this.enrolledStore) return this.enrolledIndex(options.signal ?? new AbortController().signal);
     return this.withIndexMutationLease("index", async (recoveredOwners) => {
       throwIfOperationAborted(options.signal);
@@ -6420,11 +6398,11 @@ export class Indexer {
           }
           const compacted = compactTombstones &&
             this.maybeCompactTombstones(requireLoadedCapability(store, "vector store"));
-          if (removalOnly || backfilledBlameMetadata || shouldFingerprintLegacyPair || removedStoredChunks || compacted) {
-            this.publishVectors(requireLoadedCapability(store, "vector store"));
-          }
-          if (removalOnly || removedStoredChunks || keywordTokenizerUpdated) {
-            this.saveInvertedIndex(invertedIndex);
+          const vectorsChanged = removalOnly || backfilledBlameMetadata || shouldFingerprintLegacyPair || removedStoredChunks || compacted;
+          const keywordsChanged = removalOnly || removedStoredChunks || keywordTokenizerUpdated;
+          if (vectorsChanged || keywordsChanged) {
+            this.publishVectors(vectorsChanged ? requireLoadedCapability(store, "vector store") : null,
+              keywordsChanged ? invertedIndex : undefined);
           }
         }
         saveBranchMigrationVersions(database, migrationSuffix);
@@ -6442,6 +6420,7 @@ export class Indexer {
         throwIfOperationAborted(signal);
         database.commitWriteTransaction();
         writeTransactionActive = false;
+        if (!isStructural) this.finishPublication();
         if (structuralGeneration) this.publishStructuralKeywordGeneration(invertedIndex, structuralGeneration);
         this.finalizeFailedBatchWriteState(failedProcessing.state, resolvedRetryChunkIds);
         if (scopedRoots) {
@@ -6488,8 +6467,7 @@ export class Indexer {
       if (!isStructural && compactTombstones) {
         this.maybeCompactTombstones(requireLoadedCapability(store, "vector store"));
       }
-      if (!isStructural) this.publishVectors(requireLoadedCapability(store, "vector store"));
-      if (!isStructural) this.saveInvertedIndex(invertedIndex);
+      if (!isStructural) this.publishVectors(requireLoadedCapability(store, "vector store"), invertedIndex);
       saveFilePolicies();
       if (!isStructural) {
         this.publishCommittedEmbeddingStrategy(
@@ -6508,6 +6486,7 @@ export class Indexer {
       throwIfOperationAborted(signal);
       database.commitWriteTransaction();
       writeTransactionActive = false;
+      if (!isStructural) this.finishPublication();
       if (structuralGeneration) this.publishStructuralKeywordGeneration(invertedIndex, structuralGeneration);
       this.finalizeFailedBatchWriteState(failedProcessing.state, resolvedRetryChunkIds);
       if (scopedRoots) {
@@ -6692,8 +6671,8 @@ export class Indexer {
   } {
     let branchChunkIds: Set<string> | null = null;
     let branchSymbolIds: Set<string> | null = null;
-    if (this.shouldFilterRetrievalByBranch(filterByBranch) ||
-      (filterByBranch && database.getMetadata(this.getCallGraphResolutionMetadataKey()) !== null)) {
+    const initialized = database.getMetadata(this.getCallGraphResolutionMetadataKey()) !== null;
+    if (this.shouldFilterRetrievalByBranch(filterByBranch) || (filterByBranch && initialized)) {
       const branchCatalogKeys = this.getBranchCatalogKeys();
       branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
       if (includeBranchSymbols) {
@@ -6888,8 +6867,11 @@ export class Indexer {
     const filterCurrent = (candidates: RankedCandidate[]): RankedCandidate[] => {
       const pending = new Map<string, string>();
       for (const { id, metadata } of candidates) {
-        if (metadata.embeddingKey && !currentById.has(id)) {
-          pending.set(id, metadata.embeddingKey);
+        if (!currentById.has(id)) {
+          // Legacy SQLite rows stored the plain source hash. An emb3 row
+          // always requires the full input identity, never just its source.
+          const identity = metadata.embeddingKey ?? metadata.hash;
+          if (identity && (metadata.embeddingKey || !identity.startsWith("emb3:"))) pending.set(id, identity);
         }
       }
       if (pending.size > 0) {
@@ -6899,8 +6881,7 @@ export class Indexer {
           currentById.set(id, hashes.get(id) === embeddingKey);
         }
       }
-      return candidates.filter(({ id, metadata }) =>
-        !metadata.embeddingKey || currentById.get(id) === true);
+      return candidates.filter(({ id }) => currentById.get(id) === true);
     };
     return this.searchCandidatesWithAllowedIds(
       Math.min(initialLimit, availableCount),
@@ -6934,7 +6915,8 @@ export class Indexer {
     const searchStartTime = performance.now();
 
     if (this.enrolledStore && this.getBranchReadiness(database).activeCatalogChunkCount === 0) return [];
-    if ((isStructural ? invertedIndex.getDocumentCount() : requireLoadedCapability(store, "vector store").count()) === 0) {
+    const hasVectors = !isStructural && requireLoadedCapability(store, "vector store").count() > 0;
+    if (!hasVectors && invertedIndex.getDocumentCount() === 0) {
       this.logger.search("debug", "Search on empty index", { query });
       return [];
     }
@@ -6971,7 +6953,7 @@ export class Indexer {
     const embeddingQuery = stripFilePathHint(query);
     let embedding: number[] | undefined;
     try {
-      if (!isStructural) {
+      if (hasVectors) {
         embedding = await this.getQueryEmbedding(
           embeddingQuery,
           requireLoadedCapability(provider, "embedding provider"),
@@ -7014,7 +6996,6 @@ export class Indexer {
     const keywordCandidates = await this.keywordSearch(
       query,
       candidateLimit,
-      this.config.indexing.mode === "structural" ? null : store,
       invertedIndex,
       database,
       branchChunkIds,
@@ -7293,7 +7274,6 @@ export class Indexer {
   private async keywordSearch(
     query: string,
     limit: number,
-    store: VectorStore | null,
     invertedIndex: InvertedIndex,
     database: Database,
     branchChunkIds: Set<string> | null = null,
@@ -7309,12 +7289,26 @@ export class Indexer {
       shouldPrefilterByBranch ? branchChunkIds : null,
       temporalChunkIds,
     );
+    // A lexical hit is identified by its content-addressed chunk ID and
+    // committed catalog row. Vector publication can legitimately lag BM25.
+    const metadata = new Map<string, ChunkMetadata | null>();
+    const filterCommitted = (entries: [string, number][]): [string, number][] => {
+      const missing = entries.filter(([id, score]) => score > 0 && !metadata.has(id)).map(([id]) => id);
+      if (missing.length > 0) {
+        const rows = indexedMetadata ? undefined : database.getChunksByIds(missing);
+        for (const id of missing) {
+          const row = rows?.get(id);
+          metadata.set(id, row ? this.chunkMetadataFromData(row) : indexedMetadata?.get(id) ?? null);
+        }
+      }
+      return entries.filter(([id, score]) => score > 0 && metadata.get(id));
+    };
     const nativeScores = this.enrolledStore && allowedChunkIds
       ? invertedIndex.searchScoped(query, normalizedLimit, [...allowedChunkIds])
       : indexedMetadata ? invertedIndex.search(query, normalizedLimit) : undefined;
     if (nativeScores && nativeScores.size >= normalizedLimit) onCandidateCap?.();
     const scoreEntries = nativeScores
-      ? Array.from(nativeScores).filter(([chunkId]) => !allowedChunkIds || allowedChunkIds.has(chunkId))
+      ? filterCommitted(Array.from(nativeScores).filter(([chunkId]) => !allowedChunkIds || allowedChunkIds.has(chunkId)))
       : this.searchCandidatesWithAllowedIds(
           normalizedLimit,
           invertedIndex.getDocumentCount(),
@@ -7322,36 +7316,9 @@ export class Indexer {
           allowedChunkIds !== null,
           (requestedLimit) => Array.from(invertedIndex.search(query, requestedLimit)),
           ([chunkId]) => chunkId,
+          filterCommitted,
         );
-    const scores = new Map(scoreEntries);
-
-    if (scores.size === 0) {
-      return [];
-    }
-
-    // Only fetch metadata for chunks returned by BM25 (O(n) where n = result count)
-    // instead of getAllMetadata() which fetches ALL chunks in the index
-    const metadataMap = indexedMetadata ?? (store
-      ? store.getMetadataBatch(Array.from(scores.keys()))
-      : new Map(Array.from(scores.keys()).flatMap((chunkId) => {
-          const chunk = database.getChunk(chunkId);
-          return chunk ? [[chunkId, this.chunkMetadataFromData(chunk)] as const] : [];
-        })));
-
-    const guardedIds = store
-      ? Array.from(scores.keys()).filter((chunkId) => metadataMap.get(chunkId)?.embeddingKey)
-      : [];
-    const currentHashes = guardedIds.length > 0
-      ? database.getChunkHashes(guardedIds)
-      : new Map<string, string>();
-    const results: Array<{ id: string; score: number; metadata: ChunkMetadata }> = [];
-    for (const [chunkId, score] of scores) {
-      const metadata = metadataMap.get(chunkId);
-      if (metadata && score > 0 && (!store || !metadata.embeddingKey ||
-        currentHashes.get(chunkId) === metadata.embeddingKey)) {
-        results.push({ id: chunkId, score, metadata });
-      }
-    }
+    const results = scoreEntries.map(([id, score]) => ({ id, score, metadata: metadata.get(id)! }));
 
     results.sort((a, b) => b.score - a.score);
     return results.slice(0, normalizedLimit);
@@ -7574,7 +7541,7 @@ export class Indexer {
       await this.ensureInitializedUnlocked(recoveredOwners);
       throwIfOperationAborted(options.signal);
       const recovery = this.config.indexing.mode === "structural" ? null : this.beginClearRecoveryState();
-      await this.clearIndexUnlocked(recovery?.compatibilityDecision, options.signal);
+      await this.withMaintenanceTransaction(() => this.clearIndexUnlocked(recovery?.compatibilityDecision, options.signal));
       throwIfOperationAborted(options.signal);
       if (recovery) this.finishClearRecoveryState();
       return this.indexUnlocked(
@@ -7595,7 +7562,7 @@ export class Indexer {
     await this.withIndexMutationLease("clear", async (recoveredOwners) => {
       await this.ensureInitializedUnlocked(recoveredOwners);
       const recovery = this.config.indexing.mode === "structural" ? null : this.beginClearRecoveryState();
-      await this.clearIndexUnlocked(recovery?.compatibilityDecision);
+      await this.withMaintenanceTransaction(() => this.clearIndexUnlocked(recovery?.compatibilityDecision));
     });
   }
 
@@ -7621,12 +7588,11 @@ export class Indexer {
   private clearGlobalIndexDataUnlocked(projectRoot = this.projectRoot): void {
     const { store, invertedIndex, database } = this.requireLoadedIndexState();
     const clearedBranchKeys = database.getAllBranches();
+    invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") {
       requireLoadedCapability(store, "vector store").clear();
-      this.publishVectors(requireLoadedCapability(store, "vector store"));
+      this.publishVectors(requireLoadedCapability(store, "vector store"), invertedIndex);
     }
-    invertedIndex.clear();
-    if (this.config.indexing.mode !== "structural") this.saveInvertedIndex(invertedIndex);
 
     this.fileHashCache.clear();
     this.saveFileHashCache();
@@ -7748,13 +7714,10 @@ export class Indexer {
     }
 
     const clearedBranchKeys = database.getAllBranches();
-    if (this.config.indexing.mode !== "structural") {
-      requireLoadedCapability(store, "vector store").clear();
-      this.publishVectors(requireLoadedCapability(store, "vector store"));
-    }
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") {
-      this.saveInvertedIndex(invertedIndex);
+      requireLoadedCapability(store, "vector store").clear();
+      this.publishVectors(requireLoadedCapability(store, "vector store"), invertedIndex);
     }
 
     this.fileHashCache.clear();
@@ -7792,6 +7755,10 @@ export class Indexer {
   }
 
   private async healthCheckUnlocked(options: IndexOperationOptions = {}): Promise<HealthCheckResult> {
+    return this.withMaintenanceTransaction(() => this.collectStaleEntries(options));
+  }
+
+  private async collectStaleEntries(options: IndexOperationOptions): Promise<HealthCheckResult> {
     throwIfOperationAborted(options.signal);
     const { store, invertedIndex, database } = this.requireLoadedIndexState();
 
@@ -7882,8 +7849,7 @@ export class Indexer {
     const removedCount = removedChunkKeys.length;
 
     if (removedCount > 0) {
-      if (this.config.indexing.mode !== "structural") this.publishVectors(requireLoadedCapability(store, "vector store"));
-      if (this.config.indexing.mode !== "structural") this.saveInvertedIndex(invertedIndex);
+      if (this.config.indexing.mode !== "structural") this.publishVectors(requireLoadedCapability(store, "vector store"), invertedIndex);
       throwIfOperationAborted(options.signal);
     }
 
@@ -7984,6 +7950,7 @@ export class Indexer {
     let succeeded = 0;
     let failed = 0;
 
+    database.beginWriteTransaction();
     try {
       const retryableChunks = this.iterateLatestFailedChunks(
         failedProcessing.latestById,
@@ -8046,17 +8013,22 @@ export class Indexer {
         failed += batchResult.failedChunks;
       }
 
-      this.finalizeFailedBatchWriteState(failedProcessing.state);
+      if (succeeded > 0) this.publishVectors(requireLoadedCapability(store, "vector store"), invertedIndex);
+      database.commitWriteTransaction();
+      this.finishPublication();
     } catch (error) {
       failedProcessing.state.writer.cleanup();
+      try {
+        database.rollbackWriteTransaction();
+      } catch (rollbackError) {
+        this.logger.error("Retry rollback failed", { error: getErrorMessage(rollbackError) });
+      }
       throw error;
     }
 
+    // A failed publication must not consume the only durable retry record.
+    this.finalizeFailedBatchWriteState(failedProcessing.state);
     const remaining = this.getFailedBatchesCount();
-    if (succeeded > 0) {
-      this.publishVectors(requireLoadedCapability(store, "vector store"));
-      this.saveInvertedIndex(invertedIndex);
-    }
 
     if (roots && succeeded > 0 && remaining === 0 && this.hasProjectForceReembedPending()) {
       const migrationFinalized =
@@ -8550,7 +8522,7 @@ export class Indexer {
     for (const query of identifiers.slice(0, 9)) {
       throwIfOperationAborted(options.signal);
       const candidates = await this.keywordSearch(query, MAX_KEYWORD_FILE_CANDIDATE_CHUNKS,
-        null, invertedIndex, database, allowedChunkIds, true, null, metadata, markCapped);
+        invertedIndex, database, allowedChunkIds, true, null, metadata, markCapped);
       capped ||= candidates.length >= MAX_KEYWORD_FILE_CANDIDATE_CHUNKS;
       candidates.sort((left, right) => right.score - left.score
         || left.metadata.filePath.localeCompare(right.metadata.filePath)

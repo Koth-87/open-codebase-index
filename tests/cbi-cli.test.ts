@@ -31,6 +31,7 @@ describe("ocbi CLI (with cbi compatibility alias)", () => {
     ["status", "--host=codex", /Unsupported isolated status argument: --host/],
     ["index", "--force", /Unsupported isolated index argument: --force/],
     ["index", "--dry-run", /Unsupported isolated index argument: --dry-run/],
+    ["index", "--compact", /--compact is not supported in isolated mode/],
     ["search", "--limit=13", /--limit must be an integer from 1 to 12/],
     ["search", "--json", /Unsupported isolated search argument: --json/],
     ["history", "status", /Isolated mode supports only/],
@@ -47,6 +48,30 @@ describe("ocbi CLI (with cbi compatibility alias)", () => {
     })).toBe(1);
     expect(stdout).toEqual([]);
     expect(stderr.join("\n")).toMatch(error);
+  });
+
+  it("rejects --compact combined with an incompatible ordinary index mode", async () => {
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    expect(await runCbiCli(["node", "ocbi", "index", "--compact", "--force"], "/tmp", {
+      printStdout: (text) => stdout.push(text),
+      printStderr: (text) => stderr.push(text),
+    })).toBe(1);
+    expect(stdout).toEqual([]);
+    expect(stderr.join("\n")).toContain("--compact cannot be combined with --force, --estimate-only, or --dry-run.");
+  });
+
+  it("forwards the explicit index --compact opt-in without isolated routing", async () => {
+    const runIndex = vi.fn(async () => 0);
+    expect(await runCbiCli(["node", "ocbi", "index", "--compact"], "/tmp", {
+      runIndex,
+      printStdout: () => undefined,
+      printStderr: () => undefined,
+    })).toBe(0);
+    expect(runIndex).toHaveBeenCalledWith(["--compact"], "/tmp", {
+      printStdout: expect.any(Function),
+      printStderr: expect.any(Function),
+    });
   });
 
   it.each([

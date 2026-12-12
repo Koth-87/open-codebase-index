@@ -822,6 +822,63 @@ pub fn get_chunk_hashes(
         .collect())
 }
 
+/// Look up committed chunk rows for many chunk IDs using chunked IN queries.
+/// Duplicate IDs are collapsed and missing IDs are omitted, preserving the
+/// first-seen input order. Each row carries the full chunk metadata, including
+/// source text, blame, and PDF page fields.
+pub fn get_chunks_by_ids(conn: &Connection, chunk_ids: &[String]) -> DbResult<Vec<ChunkRow>> {
+    if chunk_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::with_capacity(chunk_ids.len());
+    let mut unique_ids = Vec::with_capacity(chunk_ids.len());
+    for chunk_id in chunk_ids {
+        if seen.insert(chunk_id.as_str()) {
+            unique_ids.push(chunk_id.as_str());
+        }
+    }
+
+    let mut rows_by_id = std::collections::HashMap::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(SQL_BIND_PARAM_BATCH_SIZE) {
+        let placeholders = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tail = format!("FROM chunks WHERE chunk_id IN ({})", placeholders);
+        let mut stmt = prepare_chunk_query(conn, &tail)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(batch.iter().copied()), |row| {
+            Ok(ChunkRow {
+                chunk_id: row.get(0)?,
+                content_hash: row.get(1)?,
+                file_path: row.get(2)?,
+                start_line: row.get(3)?,
+                end_line: row.get(4)?,
+                node_type: row.get(5)?,
+                name: row.get(6)?,
+                language: row.get(7)?,
+                blame_sha: row.get(8)?,
+                blame_author: row.get(9)?,
+                blame_author_email: row.get(10)?,
+                blame_committed_at: row.get(11)?,
+                blame_summary: row.get(12)?,
+                document_kind: row.get(13)?,
+                page_start: row.get(14)?,
+                page_end: row.get(15)?,
+                source_text: row.get(16)?,
+            })
+        })?;
+        for row in rows {
+            let row = row?;
+            rows_by_id.insert(row.chunk_id.clone(), row);
+        }
+    }
+
+    Ok(unique_ids
+        .into_iter()
+        .filter_map(|chunk_id| rows_by_id.remove(chunk_id))
+        .collect())
+}
+
 /// Get all chunks for a file
 pub fn get_chunks_by_file(conn: &Connection, file_path: &str) -> DbResult<Vec<ChunkRow>> {
     let mut stmt = prepare_chunk_query(
@@ -1998,6 +2055,61 @@ mod tests {
         assert_eq!(all_hashes.last().unwrap().0, format!("c{}", total - 1));
 
         assert!(get_chunk_hashes(&conn, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_get_chunks_by_ids_deduplicates_missing_ids_and_batches() {
+        let (_temp_dir, conn) = setup_test_db();
+        let total = SQL_BIND_PARAM_BATCH_SIZE + 5;
+        for i in 0..total {
+            upsert_chunk_with_blame(
+                &conn,
+                &format!("c{}", i),
+                &format!("hash{}", i),
+                "docs/manual.pdf",
+                1,
+                2,
+                None,
+                None,
+                "pdf",
+                Some(&format!("sha{}", i)),
+                Some(&format!("author{}", i)),
+                Some("author@example.com"),
+                Some(1_700_000_000 + i as i64),
+                Some("summary"),
+                Some("pdf"),
+                Some(i as u32 + 1),
+                Some(i as u32 + 2),
+                Some(&format!("text{}", i)),
+            )
+            .unwrap();
+        }
+
+        let ids = vec![
+            format!("c{}", total - 1),
+            "missing".to_string(),
+            "c0".to_string(),
+            format!("c{}", total - 1),
+            "c1".to_string(),
+        ];
+        let rows = get_chunks_by_ids(&conn, &ids).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].chunk_id, format!("c{}", total - 1));
+        assert_eq!(rows[1].chunk_id, "c0");
+        assert_eq!(rows[2].chunk_id, "c1");
+        assert_eq!(rows[0].source_text, Some(format!("text{}", total - 1)));
+        assert_eq!(rows[0].document_kind.as_deref(), Some("pdf"));
+        assert_eq!(rows[0].page_start, Some(total as u32));
+        assert_eq!(rows[0].page_end, Some(total as u32 + 1));
+        assert_eq!(rows[0].blame_summary.as_deref(), Some("summary"));
+
+        let all_ids: Vec<String> = (0..total).map(|i| format!("c{}", i)).collect();
+        let all = get_chunks_by_ids(&conn, &all_ids).unwrap();
+        assert_eq!(all.len(), total);
+        assert_eq!(all.first().unwrap().chunk_id, "c0");
+        assert_eq!(all.last().unwrap().chunk_id, format!("c{}", total - 1));
+
+        assert!(get_chunks_by_ids(&conn, &[]).unwrap().is_empty());
     }
 
     #[test]

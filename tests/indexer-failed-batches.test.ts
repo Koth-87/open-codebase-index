@@ -1778,7 +1778,7 @@ describe("indexer failed batch recovery", () => {
     expect(retry.remaining).toBe(0);
     expect(retry.succeeded).toBeGreaterThan(0);
     expect(db.getMetadata(`index.forceReembed.${projectHash}`)).toBeNull();
-    expect(db.getMetadata(`index.embeddingStrategyVersion.${projectHash}`)).toBe("2");
+    expect(db.getMetadata(`index.embeddingStrategyVersion.${projectHash}`)).toBe("3");
     expect(db.chunkExistsOnBranch(projectABranch, sharedChunkId!)).toBe(true);
   });
 

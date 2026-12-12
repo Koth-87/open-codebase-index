@@ -102,6 +102,23 @@ describe("direct index operation progress", () => {
     for (const mock of [index, forceIndex, dryRunCost, estimateCost]) expect(mock).toHaveBeenCalledTimes(2);
   });
 
+  it("requests tombstone compaction only for an explicit direct compact opt-in", async () => {
+    const index = vi.fn().mockResolvedValue(stats());
+    const forceIndex = vi.fn().mockResolvedValue(stats());
+    defaultProjectRoots.set("jcode", projectRoot);
+    indexerCache.set(key, { index, forceIndex } as unknown as Indexer);
+
+    await runIndexCodebase(undefined, "jcode", {});
+    await runIndexCodebase(undefined, "jcode", { force: true });
+    await runIndexCodebase(undefined, "jcode", { compact: true });
+    await runIndexCodebase(undefined, "jcode", { compact: true, force: true });
+
+    expect(index.mock.calls[0]?.[1]).toMatchObject({ compactTombstones: false });
+    expect(forceIndex.mock.calls[0]?.[1]).toMatchObject({ compactTombstones: false });
+    expect(index.mock.calls[1]?.[1]).toMatchObject({ compactTombstones: true });
+    expect(forceIndex.mock.calls[1]?.[1]).toMatchObject({ compactTombstones: true });
+  });
+
   it("keeps historical path samples out of the new text section and structured details", async () => {
     const diagnostics = createCorpusDiagnostics("actual-run", { roots: [] });
     Object.assign(diagnostics.run!, { providerReportedTokens: 3, locallyEstimatedTokens: 5, unknownOriginTokens: 7 });

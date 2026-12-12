@@ -44,6 +44,7 @@ describe("indexer checkpoint resume", () => {
   let projectDir: string;
   let indexDir: string;
   let indexers: Indexer[];
+  let databases: Database[] = [];
   let fetchSpy: ReturnType<typeof vi.spyOn>;
   let failEmbeddingText: string | null;
 
@@ -99,6 +100,14 @@ describe("indexer checkpoint resume", () => {
     });
     indexers.push(indexer);
     return indexer;
+  }
+
+  // Writable handles are closed after the test body so Windows can release the
+  // SQLite files before the temp index directory is removed.
+  function openWritableDatabase(databasePath = path.join(indexDir, "codebase.db")): Database {
+    const database = new Database(databasePath);
+    databases.push(database);
+    return database;
   }
 
   function setupGlobalScope(): { projectBDir: string; kbDir: string } {
@@ -170,6 +179,7 @@ describe("indexer checkpoint resume", () => {
     projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-project-"));
     indexDir = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-index-"));
     indexers = [];
+    databases = [];
     fs.mkdirSync(path.join(projectDir, "src"), { recursive: true });
 
     fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (
@@ -192,6 +202,8 @@ describe("indexer checkpoint resume", () => {
 
   afterEach(async () => {
     await Promise.all(indexers.map((indexer) => indexer.close()));
+    for (const database of databases) database.close();
+    databases = [];
     fetchSpy.mockRestore();
     vi.unstubAllEnvs();
     fs.rmSync(projectDir, { recursive: true, force: true });
@@ -226,12 +238,14 @@ describe("indexer checkpoint resume", () => {
 
     // The batch order is not guaranteed, so derive the committed files from
     // the partial hash cache: exactly two files were checkpointed before the
-    // interruption, and the third remains pending.
+    // interruption, and the third remains pending. Hash-cache keys always use
+    // forward slashes, so normalize the OS-specific relative path before
+    // comparing them.
     const partialHashes = JSON.parse(fs.readFileSync(fileHashesPath, "utf-8")) as Record<string, string>;
     const committedFiles = Object.keys(partialHashes);
     expect(committedFiles.length).toBe(2);
     const pendingFiles = sourceFiles
-      .map((filePath) => path.relative(projectDir, filePath))
+      .map((filePath) => path.relative(projectDir, filePath).split(path.sep).join("/"))
       .filter((filePath) => !committedFiles.includes(filePath));
     expect(pendingFiles.length).toBe(1);
 
@@ -682,7 +696,7 @@ describe("indexer checkpoint resume", () => {
     await createGlobalIndexer(projectDir, "checkpoint-test-model", kbDir).index();
     await createGlobalIndexer(projectBDir, "checkpoint-test-model", kbDir).index();
 
-    const db = new Database(path.join(indexDir, "codebase.db"));
+    const db = openWritableDatabase();
     const projectAHash = projectIdentityHash(projectDir);
     db.setMetadata(`index.embeddingStrategyVersion.${projectAHash}`, "1");
 
@@ -728,7 +742,7 @@ describe("indexer checkpoint resume", () => {
     await createGlobalIndexer(projectDir, "checkpoint-test-model", kbDir).index();
     await createGlobalIndexer(projectBDir, "checkpoint-test-model", kbDir).index();
 
-    const db = new Database(path.join(indexDir, "codebase.db"));
+    const db = openWritableDatabase();
     const projectAHash = projectIdentityHash(projectDir);
     db.setMetadata(`index.embeddingStrategyVersion.${projectAHash}`, "1");
 
@@ -775,7 +789,7 @@ describe("indexer checkpoint resume", () => {
     await createGlobalIndexer(projectDir, "checkpoint-test-model", kbDir).index();
     await createGlobalIndexer(projectBDir, "checkpoint-test-model", kbDir).index();
 
-    const db = new Database(path.join(indexDir, "codebase.db"));
+    const db = openWritableDatabase();
     const projectAHash = projectIdentityHash(projectDir);
     // Simulate a pending migration whose scope files are already cached: the
     // run must still re-embed them instead of skipping them as unchanged.

@@ -33,6 +33,30 @@ pub struct ChunkData {
     pub source_text: Option<String>,
 }
 
+impl From<db::ChunkRow> for ChunkData {
+    fn from(row: db::ChunkRow) -> Self {
+        ChunkData {
+            chunk_id: row.chunk_id,
+            content_hash: row.content_hash,
+            file_path: row.file_path,
+            start_line: row.start_line,
+            end_line: row.end_line,
+            node_type: row.node_type,
+            name: row.name,
+            language: row.language,
+            blame_sha: row.blame_sha,
+            blame_author: row.blame_author,
+            blame_author_email: row.blame_author_email,
+            blame_committed_at: row.blame_committed_at,
+            blame_summary: row.blame_summary,
+            document_kind: row.document_kind,
+            page_start: row.page_start,
+            page_end: row.page_end,
+            source_text: row.source_text,
+        }
+    }
+}
+
 #[napi(object)]
 pub struct ChunkHashData {
     pub chunk_id: String,
@@ -429,6 +453,15 @@ impl Database {
                     content_hash,
                 })
                 .collect())
+        })
+    }
+
+    #[napi]
+    pub fn get_chunks_by_ids(&self, chunk_ids: Vec<String>) -> Result<Vec<ChunkData>> {
+        self.with_conn(|conn| {
+            let rows = db::get_chunks_by_ids(conn, &chunk_ids)
+                .map_err(|e| Error::from_reason(e.to_string()))?;
+            Ok(rows.into_iter().map(ChunkData::from).collect())
         })
     }
 

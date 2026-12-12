@@ -661,7 +661,7 @@ export async function getCallGraphPath(
 export async function runIndexCodebase(
   projectRoot: string | undefined,
   host: HostMode,
-  args: { force?: boolean; estimateOnly?: boolean; dryRun?: boolean; verbose?: boolean },
+  args: { force?: boolean; estimateOnly?: boolean; dryRun?: boolean; verbose?: boolean; compact?: boolean },
   onProgress?: ProgressCb,
   control?: OperationControl,
 ): Promise<
@@ -718,7 +718,7 @@ export async function runIndexCodebase(
           percentage,
         });
       }
-    }, control?.signal, control?.heartbeat, onProviderError, control?.setPhase, args.verbose);
+    }, control?.signal, control?.heartbeat, onProviderError, control?.setPhase, args.verbose, args.compact === true);
     if (!coordinated) {
       const directProgress = (progress: Parameters<NonNullable<Parameters<Indexer["index"]>[0]>>[0]): void => {
         const percentage = calculatePercentage(progress);
@@ -739,7 +739,7 @@ export async function runIndexCodebase(
         setPhase: control?.setPhase,
         heartbeat: control?.heartbeat,
         onProviderError,
-        compactTombstones: true,
+        compactTombstones: args.compact === true,
         ...(args.verbose ? { diagnostics: true } : {}),
       };
       const stats = args.force

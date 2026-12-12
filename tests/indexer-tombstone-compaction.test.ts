@@ -228,7 +228,7 @@ describe("manual tombstone compaction", () => {
       throw new Error("compaction failed");
     });
 
-    await expect(manual.index(undefined, { compactTombstones: true })).resolves.toBeDefined();
+    await expect(manual.index(undefined, { compactTombstones: true })).rejects.toThrow("compaction failed");
 
     expect(publishSpy).not.toHaveBeenCalled();
     const after = await manual.getStatus();

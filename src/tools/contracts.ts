@@ -70,6 +70,12 @@ export interface SharedIndexCodebaseArgs {
   estimateOnly?: boolean;
   dryRun?: boolean;
   verbose?: boolean;
+  /**
+   * CLI-only explicit opt-in for standalone hybrid ordinary refresh tombstone
+   * compaction. Automatic, retrieval, watcher, and host tool requests leave
+   * this unset.
+   */
+  compact?: boolean;
 }
 
 export interface SharedIndexStatusArgs {

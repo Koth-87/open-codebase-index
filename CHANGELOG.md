@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Explicit context evaluation**: Use live exact-symbol directory and file-type matching. A strict directory alias no longer earns a hit, and a matching compound suffix counts without filter recovery. Branch filtering and opt-in recovery are unchanged.
-- Ordinary refreshes and cleanup retire vectors without invoking native deletion. Explicit manual refreshes can compact tombstone-heavy graphs, and status reports retired-vector counts. Writers stage the replacement vector pair while readers can still load the previous one, and readable same-catalog source changes no longer make automatic retrieval wait for refresh completion.
+- Ordinary refreshes and cleanup retire vectors without rebuilding the graph. Status reports retired counts and ratios. `ocbi index --compact` requests a whole-store graph rebuild during a standalone hybrid refresh when at least 256 nodes and 25% of the graph are retired. Schedule this separately: a shared store needs memory for both graphs and temporary space for the new files.
+
+- Hybrid writers keep the previous vectors and keyword snapshot until the catalog transaction commits. Interrupted swaps recover using the committed generation. Keyword results use committed chunk records even when vector metadata lags; semantic results require matching persisted identity. Readable same-catalog source changes no longer make automatic retrieval wait for refresh completion.
 
   Indexes that have persisted retired vectors require the new runtime. Do not mix writers from older and newer versions on a store or downgrade the package against an updated store. Retired graph nodes are not returned by retrieval, but still occupy space until compaction or a rebuild.
 - A project can register its own catalog in a shared index even if another project already indexed its primary source files as a knowledge base. A sibling's file cache no longer spuriously requires an embedding-strategy rebuild.

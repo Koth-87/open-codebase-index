@@ -26,6 +26,7 @@ describe("mcp cli index arg parsing", () => {
       estimateOnly: false,
       dryRun: false,
       verbose: false,
+      compact: false,
     });
   });
 
@@ -53,8 +54,32 @@ describe("mcp cli index arg parsing", () => {
       estimateOnly: true,
       dryRun: false,
       verbose: true,
+      compact: false,
     });
   });
+
+  it("parses --compact as an explicit opt-in", () => {
+    const result = parseIndexArgs(["--compact"], tempDir);
+
+    expect(result).toEqual({
+      project: tempDir,
+      host: "opencode",
+      config: undefined,
+      force: false,
+      estimateOnly: false,
+      dryRun: false,
+      verbose: false,
+      compact: true,
+    });
+  });
+
+  it.each(["--force", "--estimate-only", "--dry-run"])(
+    "rejects --compact combined with %s",
+    (incompatible) => {
+      expect(() => parseIndexArgs(["--compact", incompatible], tempDir))
+        .toThrow("--compact cannot be combined with --force, --estimate-only, or --dry-run.");
+    },
+  );
 
   it("parses --dry-run as a parse-only flag", () => {
     const result = parseIndexArgs(["--dry-run"], tempDir);
@@ -67,6 +92,7 @@ describe("mcp cli index arg parsing", () => {
       estimateOnly: false,
       dryRun: true,
       verbose: false,
+      compact: false,
     });
   });
 
@@ -130,6 +156,7 @@ describe("mcp cli index command execution", () => {
       estimateOnly: true,
       dryRun: false,
       verbose: true,
+      compact: false,
     }, expect.any(Function));
   });
 
@@ -212,9 +239,42 @@ describe("mcp cli index command execution", () => {
 
     expect(exitCode).toBe(0);
     expect(initialized).toEqual([{ projectRoot: tempDir, host: "opencode", provider: "custom" }]);
-    expect(runIndex).toHaveBeenCalledWith(tempDir, "opencode", { force: false, estimateOnly: false, dryRun: false, verbose: false }, expect.any(Function));
+    expect(runIndex).toHaveBeenCalledWith(tempDir, "opencode", { force: false, estimateOnly: false, dryRun: false, verbose: false, compact: false }, expect.any(Function));
     expect(stdout).toEqual(["ok"]);
     expect(stderr).toEqual([]);
+  });
+
+  it("passes the explicit compact opt-in to the indexed run", async () => {
+    const runIndex = vi.fn(async () => ({ text: "ok" }));
+
+    const exitCode = await handleIndexCommand(["--compact"], tempDir, {
+      runIndex,
+      printStdout: () => undefined,
+      printStderr: () => undefined,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(runIndex).toHaveBeenCalledWith(
+      tempDir,
+      "opencode",
+      { force: false, estimateOnly: false, dryRun: false, verbose: false, compact: true },
+      expect.any(Function),
+    );
+  });
+
+  it("does not run an ordinary index when compact is combined with an incompatible mode", async () => {
+    const stderr: string[] = [];
+    const runIndex = vi.fn(async () => ({ text: "ok" }));
+
+    const exitCode = await handleIndexCommand(["--compact", "--force"], tempDir, {
+      runIndex,
+      printStdout: () => undefined,
+      printStderr: (text) => stderr.push(text),
+    });
+
+    expect(exitCode).toBe(1);
+    expect(runIndex).not.toHaveBeenCalled();
+    expect(stderr.join("\n")).toContain("--compact cannot be combined with --force, --estimate-only, or --dry-run.");
   });
 
   it("returns usage and exits zero on --help", async () => {

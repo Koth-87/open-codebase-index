@@ -40,6 +40,7 @@ export interface CliIndexArgs {
   estimateOnly: boolean;
   dryRun: boolean;
   verbose: boolean;
+  compact: boolean;
 }
 
 interface VisualizeArgs {
@@ -57,6 +58,7 @@ export function parseIndexArgs(argv: string[], cwd: string): CliIndexArgs {
   let estimateOnly = false;
   let dryRun = false;
   let verbose = false;
+  let compact = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -98,7 +100,7 @@ export function parseIndexArgs(argv: string[], cwd: string): CliIndexArgs {
       continue;
     }
 
-    if (arg === "--force" || arg === "--estimate-only" || arg === "--dry-run" || arg === "--verbose") {
+    if (arg === "--force" || arg === "--estimate-only" || arg === "--dry-run" || arg === "--verbose" || arg === "--compact") {
       if (arg === "--force") {
         force = true;
       }
@@ -111,6 +113,9 @@ export function parseIndexArgs(argv: string[], cwd: string): CliIndexArgs {
       if (arg === "--verbose") {
         verbose = true;
       }
+      if (arg === "--compact") {
+        compact = true;
+      }
       continue;
     }
 
@@ -121,7 +126,11 @@ export function parseIndexArgs(argv: string[], cwd: string): CliIndexArgs {
     throw new Error(`Unknown index option: ${arg}`);
   }
 
-  return { project: project ?? resolveDefaultProjectRoot(cwd), host, config, force, estimateOnly, dryRun, verbose };
+  if (compact && (force || estimateOnly || dryRun)) {
+    throw new Error("--compact cannot be combined with --force, --estimate-only, or --dry-run.");
+  }
+
+  return { project: project ?? resolveDefaultProjectRoot(cwd), host, config, force, estimateOnly, dryRun, verbose, compact };
 }
 
 export function printUsage(output: (text: string) => void = (text) => console.error(text)): void {
@@ -136,6 +145,7 @@ Options:
   --force                Rebuild index even if already up to date
   --estimate-only        Estimate indexing cost only
   --dry-run              Estimate tokens for prepared embedding inputs before cache reuse; do not index
+  --compact              Rebuild a hybrid graph if at least 256 nodes and 25% are retired
   --verbose              Include aggregate corpus diagnostics on index and dry run; index text also shows skipped-file paths
   --help                 Show this message
 
@@ -454,6 +464,7 @@ export async function handleIndexCommand(
       estimateOnly: parsedArgs.estimateOnly,
       dryRun: parsedArgs.dryRun,
       verbose: parsedArgs.verbose,
+      compact: parsedArgs.compact,
     };
 
     const result = await runIndex(parsedArgs.project, parsedArgs.host, indexArgs, (title, metadata) => {

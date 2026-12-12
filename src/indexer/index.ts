@@ -4454,7 +4454,7 @@ export class Indexer {
           this.resetLoadedIndexState();
           this.restoreVectorPublication();
         } catch (recoveryError) {
-          throw new AggregateError([error, recoveryError], "Maintenance failed; publication recovery pending", { cause: error });
+          throw new AggregateError([error, recoveryError], "Maintenance failed; publication recovery pending", { cause: recoveryError });
         }
       }
       throw error;
